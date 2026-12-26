@@ -14,7 +14,10 @@ your disc the first time you set it up.
 
 **What you need**
 - Your own `.iso` of the European *Final Fantasy X*, in any of its five languages: English **SCES-50490**, French **SCES-50491**,
-  German **SCES-50492**, Italian **SCES-50493** or Spanish **SCES-50494**. Other versions (USA SLUS-20312, Japan) do not work.
+  German **SCES-50492**, Italian **SCES-50493** or Spanish **SCES-50494**.
+- **Why not the USA disc?** It doesn't have the extra content (Dark Aeons, Penance, Expert Sphere Grid). The European discs do, so those
+  are the ones this project uses. The USA disc (SLUS-20312) and the original Japanese one do not work. The Japanese International disc
+  has the extra content too, but it is not supported yet.
 - Windows 10 or 11, 64-bit, a processor with AVX2 (about 2015 or later), a graphics card with Vulkan or Direct3D 12,
   and about 3 GB of free space for the build.
 - **Linux / Steam Deck:** works through Proton (tested with RecompLauncher on Linux). The first setup and the first Play take
