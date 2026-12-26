@@ -1,5 +1,7 @@
 # FFX Recomp
 
+**[Watch the trailer](https://youtu.be/1octkxx7dMU)** (YouTube, 4K 60 FPS)
+
 A native PC version of **Final Fantasy X** (PS2, European release, with the International content: Dark Aeons, Penance,
 Expert Sphere Grid), **in any of its five languages: English, French, German, Italian or Spanish**. The game's code is
 translated to native x86-64 code and its graphics are drawn by your GPU,
