@@ -37,20 +37,22 @@ Everything the game writes (memory card, settings, save states, logs, the build)
 
 ## Highlights
 
+- **60 FPS (optional):** new pictures in between the game's own; the speed of the game, the sound and the voices stay as they are. For a
+  dedicated graphics card. Almost complete: small glitches may still appear.
+- **HD (optional):** the painted scenery, the textures of the 3D world, the menus and the films are made sharper on your PC, from your
+  own game, by small neural networks on your graphics card. The letters, numbers and subtitles are drawn again and stay sharp at any
+  size. The 3D world and the films need a dedicated graphics card.
 - **Five languages:** play with the English, French, German, Italian or Spanish disc, with the game's dialogue, subtitles
   and menus in your disc's language. The launcher sees which disc it is and builds the game for it. Each language keeps its own
   saves, as on the PS2.
 - Up to 4x resolution, SMAA / FXAA / temporal anti-aliasing, sharp text and menus.
 - Picture shapes: the original 4:3, or stretched to fill the screen (F3).
 - 50 Hz (original PAL speed) or 60 Hz (the whole game 20% faster, as in the USA version).
-- **60 FPS (optional):** new pictures in between the game's own; the speed of the game, the sound and the voices stay as they are. For a
-  dedicated graphics card. Almost complete: small glitches may still appear.
 - Spells, summons and effects are compiled ahead of time from your disc: no pauses the first time they appear.
 - Al Bhed subtitles translated (optional): Al Bhed speech shows already translated (in pink, as with all primers), without touching your save's primers.
-- HD scenery and HD 3D world (optional): the painted backgrounds and the textures of the 3D world made sharper on
-  your PC, from your own game, by small neural networks on your graphics card.
 - PCSX2 HD texture packs work as they are (see below).
-- Xbox, PlayStation or Nintendo button icons (automatic by controller), with the Nintendo layout (A confirms) as an option.
+- Xbox, PlayStation or Nintendo button icons (automatic by controller), or your own keys when you play with the keyboard. The Nintendo
+  layout (A confirms) is an option.
 - Controller vibration, quick menu (F1 or L3 + R3), save states (F5 / F8), restart the game from the quick menu.
 - Launcher and quick menu in English, Portuguese, French, Spanish, German and Italian.
 - The launcher compares the choices of each picture option in a picture of your own game (your last quick save), made on your PC.
