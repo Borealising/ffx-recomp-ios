@@ -243,7 +243,7 @@ std::pair<std::uint32_t, std::uint32_t> StaticProgram::code_range() const {
     return first < last ? std::pair<std::uint32_t, std::uint32_t>{first, last} : std::pair<std::uint32_t, std::uint32_t>{0, 0};
 }
 
-LiveResult generate_live(const LiveRequest &request, const std::filesystem::path &out_dir) {
+LiveResult generate_live(const LiveRequest &request, const std::filesystem::path &out_dir, StaticEffect *effect) {
     LiveResult result;
     try {
         const std::uint32_t size = static_cast<std::uint32_t>(request.image.size());
@@ -304,7 +304,7 @@ LiveResult generate_live(const LiveRequest &request, const std::filesystem::path
                 result.code_end = hi;
             }
         }
-        const Image image = Image::raw(request.base, request.image, text);
+        Image image = Image::raw(request.base, request.image, text);
         // The first translation of an image looks through all of it (and takes every place after a return as a function start, so that the
         // short functions that only pointer tables name are there too: each missed one used to cost a pause of its own). A later one for an
         // image that is already in place translates just what the missed entry reaches, which is a fraction of the compile time.
@@ -344,7 +344,7 @@ LiveResult generate_live(const LiveRequest &request, const std::filesystem::path
         } else {
             checks = checks_for_window(o, program);
         }
-        const std::vector<Translation> translations{{&image, &program, nullptr, request.prefix, false, request.name, size, std::move(checks), true, request.base, std::move(soft)}};
+        Translation translation{&image, &program, nullptr, request.prefix, false, request.name, size, std::move(checks), true, request.base, std::move(soft)};
         for (std::uint32_t pc = program.base; pc < program.end; pc += 4) {
             if (!program.is_code(pc)) continue;
             ++result.code;
@@ -357,6 +357,15 @@ LiveResult generate_live(const LiveRequest &request, const std::filesystem::path
         }
         std::sort(result.calls_out.begin(), result.calls_out.end());
         result.calls_out.erase(std::unique(result.calls_out.begin(), result.calls_out.end()), result.calls_out.end());
+        if (effect) {
+            effect->image = std::move(image);
+            effect->program = std::move(program);
+            translation.image = &effect->image;
+            translation.program = &effect->program;
+            effect->translation = std::move(translation);
+            result.ok = true;
+            return result;
+        }
         CodegenOptions options;
         options.output = ps2::os::utf8(out_dir);
         options.live_stamp = request.stamp;
@@ -369,7 +378,7 @@ LiveResult generate_live(const LiveRequest &request, const std::filesystem::path
         // Linux through Wine, where starting a program costs much more).
         if (request.unit_bits) options.unit_bits = request.unit_bits;
         const auto coding = std::chrono::steady_clock::now();
-        generate(translations, options);
+        generate({std::move(translation)}, options);
         result.codegen_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - coding).count();
         for (const auto &entry : std::filesystem::directory_iterator(out_dir))
             if (entry.path().extension() == ".cpp" && entry.path().filename() != "table.cpp") ++result.units;

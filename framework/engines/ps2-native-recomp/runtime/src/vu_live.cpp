@@ -3,9 +3,9 @@
 #include "ps2/crash.hpp"
 #include "ps2/os.hpp"
 
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(PS2_AOT_ONLY)
 
-// The browser build has its own compiler for vector programs (vu_jit_web.cpp): nothing to do here.
+// The browser has its own compiler. AOT targets interpret any unknown vector program.
 namespace ps2::vu::live {
 std::atomic<bool> g_ready{false};
 void start(const std::string &) {}

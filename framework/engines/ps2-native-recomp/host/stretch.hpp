@@ -73,6 +73,7 @@ struct PipeConfig {
     double pace_stretch_ms = 120.0;  // minimum recovery headroom; a long recent gap may require more
     double restart_ms = 50.0;     // after running dry: play again once this much is waiting
     double refill_ms = 80.0;      // after flush(): this much silence goes before the game's next sound
+    bool collect_stats = true;   // a real-time audio callback can opt out of the statistics mutex
 };
 
 struct PipeStats {
@@ -126,7 +127,8 @@ public:
     }
 
     // ---- device thread. Fills `frames` frames. `overlay` (may be null) is applied to the whole block, before the taps see it.
-    void render(std::int16_t *out, std::size_t frames, double now, void (*overlay)(std::int16_t *, std::size_t) = nullptr);
+    // Returns the number of frames made before filling any shortfall with silence.
+    std::size_t render(std::int16_t *out, std::size_t frames, double now, void (*overlay)(std::int16_t *, std::size_t) = nullptr);
 
     PipeStats stats() const;
     const PipeConfig &config() const { return config_; }
@@ -159,6 +161,7 @@ private:
     double alive_ = 0.0, last_push_t_ = -1.0, wait_since_ = 0.0;
     double pace_limit_ms_, pace_frame_time_ = -1.0, more_ms_ = 0.0;
     std::uint64_t pushed_ = 0, dropped_ = 0;
+    std::size_t fade_after_refill_ = 0;
 
     // device thread only
     double level_ms_ = -1.0, last_render_ = -1.0;

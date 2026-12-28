@@ -1,0 +1,70 @@
+name: iPad and iOS test report
+description: Share a successful test or a reproducible problem with the mobile preview.
+title: "[iOS] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This is public. Please use text only.** Check [existing reports](https://github.com/Borealising/ffx-recomp-ios/issues) first.
+
+        Keep personal information, device names and IDs, signing details, raw logs, local paths, screenshots, recordings, apps, discs, generated files and saves private.
+  - type: input
+    id: version
+    attributes:
+      label: Fork version or short commit
+      placeholder: "0.0.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Test environment
+      options:
+        - Physical iPad
+        - Physical iPhone
+        - Simulator
+        - Mac build or installation
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Device family and OS version
+      description: A general model and OS version are enough. Omit names and unique identifiers.
+      placeholder: "iPad Air, iPadOS 18"
+  - type: dropdown
+    id: edition
+    attributes:
+      label: Disc edition
+      options:
+        - Japanese International
+        - European English
+        - European French
+        - European German
+        - European Italian
+        - European Spanish
+        - Not applicable
+  - type: dropdown
+    id: controls
+    attributes:
+      label: Controls
+      multiple: true
+      options:
+        - Touch
+        - Extended gamepad
+        - Not tested
+  - type: textarea
+    id: result
+    attributes:
+      label: What did you try and how far did you get?
+      description: Include the steps, expected result and actual result. If something failed, say whether it repeats and what last worked.
+      placeholder: "I saved at a save point, closed the app and reopened it. Load Game showed my new save and I could continue."
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Before posting
+      options:
+        - label: I removed identifying information and included no files, images, recordings or raw logs.
+          required: true

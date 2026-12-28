@@ -1,0 +1,49 @@
+#!/bin/bash
+# Optional disc coverage needs a previous --target mac build in the same work directory.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/../.."
+engine="$PWD/framework/engines/ps2-native-recomp"
+work="${FFX_WORK:-$HOME/Library/Developer/FFX-Recomp-iOS}"
+python3 - "$PWD" "$work" <<'PY'
+from pathlib import Path
+import sys
+root,work=map(lambda p:Path(p).resolve(),sys.argv[1:])
+if work==root or root in work.parents:
+    sys.exit("Keep generated test files outside the repository.")
+PY
+tests="$work/tests"
+mkdir -p "$tests"
+python3 -m unittest discover -s ios/tests
+compile=(xcrun clang++ -std=c++20 -O2 -ffp-contract=off -I"$engine/host" -I"$engine/recomp" -I"$engine/runtime/include")
+"${compile[@]}" "$engine/tests/stick_map.cpp" -o "$tests/check-sticks"
+"$tests/check-sticks"
+"${compile[@]}" "$engine/host/stretch.cpp" "$engine/tests/stretch_test.cpp" -o "$tests/check-stretch"
+"$tests/check-stretch" > "$tests/audio-upstream.log" || { grep FAIL "$tests/audio-upstream.log" || true; exit 1; }
+tail -1 "$tests/audio-upstream.log"
+"${compile[@]}" "$engine/host/stretch.cpp" ios/tests/audio.cpp -o "$tests/check-audio"
+"$tests/check-audio"
+cmake -S "$engine" -B "$tests" -G 'Unix Makefiles' -DCMAKE_BUILD_TYPE=Release -DPS2_AOT_ONLY=ON
+targets=(ps2icachetest ps2dispatchmoduletest ps2savetest ps2savenamestest ps2pacetest ps2mmitest ps2disclayerstest)
+cmake --build "$tests" --target "${targets[@]}" --parallel 4
+"${compile[@]}" ios/tests/static_dispatch.cpp "$tests/libps2runtime.a" -o "$tests/check-dispatch"
+for program in "${targets[@]}" check-dispatch; do
+    (cd "$tests" && "./$program" > "$program.log" 2>&1) || { echo "Failed. See $tests/$program.log"; exit 1; }
+    echo "$program passed"
+done
+if [[ $# == 1 ]]; then
+    python3 - "$1" "$work/disc.json" <<'PY'
+from pathlib import Path
+import json,sys
+sys.path.insert(0,"ios")
+from build import sha256
+if sha256(Path(sys.argv[1])) != json.loads(Path(sys.argv[2]).read_text())['sha256']:
+    sys.exit("Use the original disc for this build.")
+PY
+    "${compile[@]}" ios/tests/check_effects.cpp "$work/mac-static/libps2game.a" "$work/mac-static/libps2effects.a" \
+        "$work/tools/libps2runtime.a" -o "$tests/check-effects"
+    "$tests/check-effects" "$1"
+elif [[ $# != 0 ]]; then
+    echo "Usage: ios/tests/check.sh [disc.iso]" >&2
+    exit 2
+fi

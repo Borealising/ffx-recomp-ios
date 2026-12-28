@@ -958,6 +958,10 @@ int main(int argc, char **argv) {
     }
     register_generated_code();
     register_generated_vu();
+#ifdef PS2_STATIC_EFFECTS
+    extern void register_generated_effects();
+    register_generated_effects();
+#endif
     // Main processor code the build does not know (code a game copies into a window while it runs) is translated and compiled on the
     // spot, the game waiting (docs/ee-live.md). On in a window, off in headless runs unless PS2_EE_LIVE asks (a headless run is how
     // port.sh explores, and it wants the stop): PS2_EE_LIVE=1 (or a folder for the compiled libraries), PS2_EE_LIVE=0 switches it off.

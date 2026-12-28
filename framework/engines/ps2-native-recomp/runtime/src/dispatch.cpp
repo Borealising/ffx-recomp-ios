@@ -374,8 +374,11 @@ bool adopt_with_hole(std::uint32_t lo, std::uint32_t hi, std::uint32_t &hole_lo,
         if (m.checks[2 * c] >= best_lo && m.checks[2 * c] < best_hi) in_hole.push_back(c);
     for (std::uint32_t u = 0; u < m.count; ++u) {
         const UnitInfo &unit = m.units[u];
-        for (std::uint32_t off = unit.base; off < unit.base + unit.size; off += 4) {
-            if (!unit.entries[(off - unit.base) >> 2] || off + 64 <= best_lo || off >= best_hi) continue;
+        // The aligned first unit can start before the module. Its relative
+        // base then wraps below zero, so an absolute end test skips it.
+        for (std::uint32_t at = 0; at < unit.size; at += 4) {
+            const std::uint32_t off = unit.base + at;
+            if (off >= m.size || !unit.entries[at >> 2] || off + 64 <= best_lo || off >= best_hi) continue;
             std::vector<std::uint32_t> words;
             for (const std::uint32_t c : in_hole)
                 if (m.checks[2 * c] >= off && m.checks[2 * c] < off + 64) {

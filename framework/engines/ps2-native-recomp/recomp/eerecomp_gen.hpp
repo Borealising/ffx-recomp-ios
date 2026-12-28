@@ -119,6 +119,13 @@ struct LiveResult {
 
 // Translates one captured window image into C++ files in out_dir, as eerecomp does for an image it reads from overlays/ (the same
 // analysis, the same checks, the same code generator), as a module of its own that the runner adds to the ones it has.
-LiveResult generate_live(const LiveRequest &request, const std::filesystem::path &out_dir);
+// An offline caller can keep the analysed image and emit a single table for all
+// effects. Keep the object in place while using its translation's pointers.
+struct StaticEffect {
+    Image image;
+    Program program;
+    Translation translation;
+};
+LiveResult generate_live(const LiveRequest &request, const std::filesystem::path &out_dir, StaticEffect *effect = nullptr);
 
 }  // namespace recomp

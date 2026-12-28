@@ -1,13 +1,34 @@
 #include "ps2/ee_live.hpp"
 
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(PS2_AOT_ONLY)
 
-// The browser build has no compiler to call: code the build does not know still stops the game there.
+#ifdef PS2_AOT_ONLY
+#include "ps2/memory.hpp"
+namespace ps2 {
+bool has_exact_code(std::uint32_t pc);
+bool adopt_with_hole(std::uint32_t lo, std::uint32_t hi, std::uint32_t &hole_lo, std::uint32_t &hole_hi,
+                     std::uint32_t &module_lo, std::uint32_t &module_hi, std::string &name);
+}
+#endif
+
+// No compiler on this target. Missing code remains a visible error in dispatch.
 namespace ps2::ee::live {
 void start(const std::string &, const std::string &, const std::string &) {}
 void start(std::span<const std::uint8_t>, const std::string &, const std::string &) {}
 bool active() { return false; }
+#ifdef PS2_AOT_ONLY
+// Battle overlays reuse part of their text for data after startup. The desktop
+// watcher re-indexes these modules before a call. Without a compiler worker,
+// apply the same validation on the first miss. Never execute a changed entry.
+bool translate_missing(std::uint32_t pc) {
+    if (pc >= kRamSize || (pc & 3u)) return false;
+    std::uint32_t lo, hi, base, end;
+    std::string name;
+    return ps2::adopt_with_hole(pc, pc + 4, lo, hi, base, end, name) && ps2::has_exact_code(pc);
+}
+#else
 bool translate_missing(std::uint32_t) { return false; }
+#endif
 void frame_tick() {}
 }  // namespace ps2::ee::live
 
@@ -16,6 +37,9 @@ void frame_tick() {}
 #include "live_build.hpp"
 
 #include "eerecomp_gen.hpp"
+#ifdef PS2_EFFECT_TOOL
+#include "effects.hpp"
+#endif
 #include "ps2/crash.hpp"
 #include "ps2/ee_live_abi.hpp"
 #include "ps2/generated.hpp"
@@ -2017,6 +2041,44 @@ void dump_look() {
 }
 
 }  // namespace
+
+#ifdef PS2_EFFECT_TOOL
+// Only used by the offline build tool in a fresh process. Reuse the desktop
+// scanner and the same candidate rules as pretranslate(). No work is handed
+// to the compiler workers, and no live library or cache is created.
+std::size_t scan_effects(const EffectVisitor &visit) {
+    const auto programs = pre::find_programs();
+    for (const auto &bytes : programs) {
+        if (bytes.size() > kRamSize - pre::kBase) throw std::runtime_error("effect outside EE RAM");
+        const auto end = pre::kBase + static_cast<std::uint32_t>(bytes.size());
+        std::memcpy(g_ram + pre::kBase, bytes.data(), bytes.size());
+        for (const auto &[lo, hi] : code_stretches(pre::kBase, end)) {
+            const auto size = std::min(std::max(hi - lo, 0x400u), static_cast<std::uint32_t>(kRamSize - lo));
+            recomp::LiveRequest r;
+            r.base = r.text_begin = lo;
+            r.text_end = hi;
+            r.sparse_checks = true;
+            r.image.assign(g_ram + lo, g_ram + lo + size);
+            r.name = recomp::window_name(lo, r.image.data(), r.image.size());
+            r.prefix = "m_" + r.name + "_";
+            r.candidates = code_heads(lo, hi);
+            r.candidates.push_back(lo);
+            const auto starts = start_places(lo, hi);
+            r.candidates.insert(r.candidates.end(), starts.begin(), starts.end());
+            for (std::uint32_t a = pre::kBase; a + 4 <= end; a += 4) {
+                std::uint32_t w;
+                std::memcpy(&w, g_ram + a, 4);
+                if (w >= lo && w < hi && !(w & 3u)) r.candidates.push_back(w);
+            }
+            std::sort(r.candidates.begin(), r.candidates.end());
+            r.candidates.erase(std::unique(r.candidates.begin(), r.candidates.end()), r.candidates.end());
+            visit(r, starts);
+        }
+        std::memset(g_ram + pre::kBase, 0, bytes.size());
+    }
+    return programs.size();
+}
+#endif
 
 void frame_tick() {
     if (!g || !g->ready) return;

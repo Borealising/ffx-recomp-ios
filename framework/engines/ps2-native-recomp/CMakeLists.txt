@@ -16,6 +16,19 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(PS2_GENERATED "" CACHE PATH "Folder with the C++ generated for a game")
 set(PS2_RUNTIME_LIB "" CACHE FILEPATH "libps2runtime.a built earlier from this source tree (scripts/runtime.sh); a game links it instead of compiling the runtime again")
 
+option(PS2_AOT_ONLY "Build the runtime without a process launcher or dynamic compiler" ${IOS})
+option(PS2_EFFECT_TOOL "Build the disc effects translator on the development computer" OFF)
+set(PS2_EFFECTS "" CACHE PATH "Folder with statically translated disc effects")
+if(IOS AND NOT PS2_AOT_ONLY)
+    message(FATAL_ERROR "iOS needs ahead-of-time translation")
+endif()
+if(IOS AND PS2_GENERATED AND NOT PS2_EFFECTS)
+    message(FATAL_ERROR "Generate the static disc effects before building for iOS")
+endif()
+if(PS2_AOT_ONLY OR PS2_EFFECT_TOOL)
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>")
+endif()
+
 # ps2run.exe with no DLL next to it (SDL2 and winpthread linked in): the single-file pack (scripts/extract_disc.py bundle). The normal Windows build
 # keeps SDL2.dll beside the program.
 option(PS2_WIN_STATIC "Link ps2run.exe fully static, for the single-file pack" OFF)
@@ -32,7 +45,7 @@ if(EMSCRIPTEN)
     add_link_options(-msimd128 -mtail-call -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=0 -pthread)
 endif()
 
-if(NOT EMSCRIPTEN)
+if(NOT EMSCRIPTEN AND NOT IOS)
     add_executable(eerecomp
         recomp/main.cpp
         recomp/r5900.cpp
@@ -86,7 +99,6 @@ else()
         runtime/src/vu_micro.cpp
         runtime/src/vu_jit.cpp
         runtime/src/vu_jit_web.cpp
-        runtime/src/live_build.cpp
         runtime/src/vu_live.cpp
         runtime/src/ee_live.cpp
         runtime/src/ipu/idct.cpp
@@ -126,13 +138,18 @@ else()
         target_include_directories(ps2twin PRIVATE runtime/include runtime/src)
         target_compile_options(ps2twin PRIVATE -Wall -Wextra)
         target_sources(ps2runtime PRIVATE runtime/src/twin.cpp $<TARGET_OBJECTS:ps2twin>)
-        # Vector programs the build does not know are compiled while the game runs (runtime/src/vu_live.cpp, docs/vu-live.md): the
-        # generator is the one of the vurecomp tool, and the headers its output includes are embedded in the runner.
-        target_sources(ps2runtime PRIVATE recomp/vurecomp_gen.cpp)
-        # Main processor code that the build does not know is translated, compiled and loaded while the game runs too
-        # (runtime/src/ee_live.cpp, docs/ee-live.md): the translator is the one of the eerecomp tool, and the headers its output includes
-        # are embedded in the runner as well.
-        target_sources(ps2runtime PRIVATE recomp/eerecomp_gen.cpp recomp/codegen.cpp recomp/analysis.cpp recomp/r5900.cpp recomp/elf.cpp recomp/snr2.cpp)
+        if(PS2_AOT_ONLY)
+            target_compile_definitions(ps2runtime PRIVATE PS2_AOT_ONLY)
+        else()
+            target_sources(ps2runtime PRIVATE runtime/src/live_build.cpp)
+            # Vector programs the build does not know are compiled while the game runs (runtime/src/vu_live.cpp, docs/vu-live.md): the
+            # generator is the one of the vurecomp tool, and the headers its output includes are embedded in the runner.
+            target_sources(ps2runtime PRIVATE recomp/vurecomp_gen.cpp)
+            # Main processor code that the build does not know is translated, compiled and loaded while the game runs too
+            # (runtime/src/ee_live.cpp, docs/ee-live.md): the translator is the one of the eerecomp tool, and the headers its output includes
+            # are embedded in the runner as well.
+            target_sources(ps2runtime PRIVATE recomp/eerecomp_gen.cpp recomp/codegen.cpp recomp/analysis.cpp recomp/r5900.cpp recomp/elf.cpp recomp/snr2.cpp)
+        endif()
         # Recomp Achievements (third_party/recompachievements, its own license: free for games): the C library and the rcheevos runtime
         # it uses for memory rules, inside the runtime library so a game's build links nothing more (system.cpp calls it)
         enable_language(C)
@@ -143,27 +160,37 @@ else()
         set_source_files_properties(${RLA_SRC} PROPERTIES COMPILE_DEFINITIONS RC_DISABLE_LUA
             COMPILE_OPTIONS "-w;-I${RLA}/third_party/rcheevos/include;-I${RLA}/third_party/rcheevos/src;-I${RLA}/third_party/cjson")
         target_include_directories(ps2runtime PRIVATE "${RLA}/include")
-        target_include_directories(ps2runtime PRIVATE recomp)
-        foreach(entry "cpu:Cpu" "fpu:Fpu" "vu:Vu" "vu_ops:VuOps" "memory:Memory" "mmi:Mmi" "generated:Generated" "ee_live_abi:EeLiveAbi")
-            string(REPLACE ":" ";" pair "${entry}")
-            list(GET pair 0 hdr)
-            list(GET pair 1 sym)
-            set(live_hdr "${CMAKE_BINARY_DIR}/live_hdr_${hdr}.cpp")
-            add_custom_command(OUTPUT "${live_hdr}"
-                COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/include/ps2/${hdr}.hpp -DOUT=${live_hdr} -DNAME=kLiveHdr${sym} -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
-                DEPENDS runtime/include/ps2/${hdr}.hpp cmake/embed.cmake)
-            target_sources(ps2runtime PRIVATE "${live_hdr}")
-        endforeach()
-        # the compiler this runner was built with is the last place vu_live.cpp looks for one
-        set_property(SOURCE runtime/src/live_build.cpp APPEND PROPERTY COMPILE_DEFINITIONS "PS2_LIVE_DEFAULT_CXX=\"${CMAKE_CXX_COMPILER}\"")
+        if(NOT PS2_AOT_ONLY)
+            target_include_directories(ps2runtime PRIVATE recomp)
+            foreach(entry "cpu:Cpu" "fpu:Fpu" "vu:Vu" "vu_ops:VuOps" "memory:Memory" "mmi:Mmi" "generated:Generated" "ee_live_abi:EeLiveAbi")
+                string(REPLACE ":" ";" pair "${entry}")
+                list(GET pair 0 hdr)
+                list(GET pair 1 sym)
+                set(live_hdr "${CMAKE_BINARY_DIR}/live_hdr_${hdr}.cpp")
+                add_custom_command(OUTPUT "${live_hdr}"
+                    COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/include/ps2/${hdr}.hpp -DOUT=${live_hdr} -DNAME=kLiveHdr${sym} -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
+                    DEPENDS runtime/include/ps2/${hdr}.hpp cmake/embed.cmake)
+                target_sources(ps2runtime PRIVATE "${live_hdr}")
+            endforeach()
+            # the compiler this runner was built with is the last place vu_live.cpp looks for one
+            set_property(SOURCE runtime/src/live_build.cpp APPEND PROPERTY COMPILE_DEFINITIONS "PS2_LIVE_DEFAULT_CXX=\"${CMAKE_CXX_COMPILER}\"")
+        endif()
     endif()
 endif()
-if(NOT WIN32 AND NOT EMSCRIPTEN)
+if(PS2_EFFECT_TOOL)
+    if(PS2_AOT_ONLY OR PS2_PREBUILT OR EMSCRIPTEN)
+        message(FATAL_ERROR "Build the effects translator with the full host runtime")
+    endif()
+    target_compile_definitions(ps2runtime PRIVATE PS2_EFFECT_TOOL)
+    add_executable(ffx_effects EXCLUDE_FROM_ALL recomp/effects.cpp)
+    target_link_libraries(ffx_effects PRIVATE ps2runtime)
+endif()
+if(NOT WIN32 AND NOT EMSCRIPTEN AND NOT PS2_AOT_ONLY)
     target_link_libraries(ps2runtime ${PS2_API} ${CMAKE_DL_LIBS})  # vu_live.cpp loads libraries with dlopen
 endif()
 target_include_directories(ps2runtime ${PS2_API} "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
 
-if(NOT EMSCRIPTEN)
+if(NOT IOS AND NOT EMSCRIPTEN)
     # Rewritten EE instructions after FlushCache/iFlushCache, no game needed.
     add_executable(ps2icachetest EXCLUDE_FROM_ALL tests/ee_icache.cpp)
     target_link_libraries(ps2icachetest PRIVATE ps2runtime)
@@ -171,7 +198,7 @@ if(NOT EMSCRIPTEN)
         target_link_libraries(ps2icachetest PRIVATE synchronization)
     endif()
 endif()
-if(NOT EMSCRIPTEN)
+if(NOT IOS AND NOT EMSCRIPTEN)
     # A relocatable module's missing entry, cold and warm lookup, made-up SNR2 and xff2 images, no game needed: ninja ps2dispatchmoduletest
     add_executable(ps2dispatchmoduletest EXCLUDE_FROM_ALL tests/dispatch_module_entry.cpp)
     target_link_libraries(ps2dispatchmoduletest PRIVATE ps2runtime)
@@ -187,7 +214,7 @@ if(NOT EMSCRIPTEN)
     endif()
 endif()
 # the IOP thread manager tested through a synthetic module, no game needed: ninja ps2thbasetest
-if(NOT EMSCRIPTEN)
+if(NOT IOS AND NOT EMSCRIPTEN)
     add_executable(ps2thbasetest EXCLUDE_FROM_ALL tests/iop_thbase.cpp)
     target_include_directories(ps2thbasetest PRIVATE runtime/src)
     target_link_libraries(ps2thbasetest PRIVATE ps2runtime)
@@ -270,12 +297,14 @@ if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
         else()
             target_link_libraries(ps2runtime ${PS2_API} "${PS2_WGPU_DIR}/lib/libwgpu_native.a" dl pthread m)
         endif()
-        if(APPLE)
+        if(IOS)
+            target_link_libraries(ps2runtime ${PS2_API} "-framework Metal" "-framework QuartzCore" "-framework Foundation" "-framework CoreFoundation" "-framework IOSurface" objc)
+        elseif(APPLE)
             target_link_libraries(ps2runtime ${PS2_API} "-framework Metal" "-framework QuartzCore" "-framework Foundation" "-framework CoreFoundation" "-framework IOKit" "-framework IOSurface" objc)
         endif()
     endif()
     # the GS's mipmapping in the software reference and the draw program, no game data (docs/mipmap.md): ninja ps2mipmaptest
-    if(NOT EMSCRIPTEN)
+    if(NOT EMSCRIPTEN AND NOT IOS)
         add_executable(ps2mipmaptest EXCLUDE_FROM_ALL tests/mipmap.cpp)
         target_include_directories(ps2mipmaptest PRIVATE runtime/src)
         target_link_libraries(ps2mipmaptest PRIVATE ps2runtime)
@@ -283,7 +312,7 @@ if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
 endif()
 
 # Differential test of the experimental card path (hwdraw.cpp) against the painter: ninja ps2hwalpha. Links the runtime (the draw path is the game's own).
-if(NOT EMSCRIPTEN AND EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
+if(NOT IOS AND NOT EMSCRIPTEN AND EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
     add_executable(ps2hwalpha EXCLUDE_FROM_ALL tests/hwalpha.cpp)
     target_include_directories(ps2hwalpha PRIVATE runtime/src "${PS2_WGPU_DIR}/include")
     target_link_libraries(ps2hwalpha PRIVATE ps2runtime)
@@ -293,7 +322,7 @@ if(NOT EMSCRIPTEN AND EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
 endif()
 
 # Stand-alone measurements of what the card path asks of a graphics card: ninja ps2hwprobe. Uses wgpu only, not the runtime.
-if(NOT EMSCRIPTEN AND EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
+if(NOT IOS AND NOT EMSCRIPTEN AND EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
     add_executable(ps2hwprobe EXCLUDE_FROM_ALL tests/hwprobe.cpp)
     target_include_directories(ps2hwprobe PRIVATE "${PS2_WGPU_DIR}/include")
     if(WIN32)
@@ -306,7 +335,7 @@ if(NOT EMSCRIPTEN AND EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
     endif()
 endif()
 
-if(NOT EMSCRIPTEN)
+if(NOT IOS AND NOT EMSCRIPTEN)
     add_executable(ps2sifcmdtest EXCLUDE_FROM_ALL tests/sif_cmd_intr.cpp)
     target_include_directories(ps2sifcmdtest PRIVATE runtime/src)
     target_link_libraries(ps2sifcmdtest PRIVATE ps2runtime)
@@ -636,9 +665,27 @@ if(PS2_GENERATED)
     include("${CMAKE_SOURCE_DIR}/cmake/lowopt.cmake")
     ps2_lowopt_apply(ps2game)
     target_include_directories(ps2game PRIVATE "${PS2_GENERATED}")
-    target_link_libraries(ps2game PUBLIC ps2runtime)
     target_compile_options(ps2game PRIVATE -Wno-unused-label -Wno-unused-variable)
 
+    if(PS2_EFFECTS)
+        if(NOT EXISTS "${PS2_EFFECTS}/table.cpp")
+            message(FATAL_ERROR "Generate disc effects with ffx_effects first")
+        endif()
+        file(GLOB effect_units CONFIGURE_DEPENDS "${PS2_EFFECTS}/*.cpp")
+        add_library(ps2effects STATIC ${effect_units})
+        target_link_libraries(ps2effects PUBLIC ps2runtime)
+        target_compile_options(ps2effects PRIVATE -Wno-unused-label -Wno-unused-variable)
+        set_target_properties(ps2effects PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 6)
+        target_link_libraries(ps2game PUBLIC ps2effects)
+        target_compile_definitions(ps2game INTERFACE PS2_STATIC_EFFECTS)
+    else()
+        target_link_libraries(ps2game PUBLIC ps2runtime)
+    endif()
+    if(IOS)
+        # The small signing project in ios/ links these archives.
+        add_custom_target(ffx_ios_libraries ALL DEPENDS ps2game ps2effects ps2runtime)
+        return()
+    endif()
     if(EMSCRIPTEN)
         set(PS2_WEB_ELF "" CACHE FILEPATH "Game executable preloaded as /game/core.elf")
         set(PS2_WEB_BOOT_FILE "" CACHE FILEPATH "Text file holding the argv[0] the game sees, preloaded as /game/boot.txt")
@@ -660,7 +707,7 @@ if(PS2_GENERATED)
     endif()
 
     add_executable(ps2run host/main.cpp host/crash.cpp host/switch_file.cpp)  # crash.cpp: the lines a crash writes to the log; switch_file.cpp: switches.txt
-    target_link_libraries(ps2run PRIVATE ps2game ps2runtime)
+    target_link_libraries(ps2run PRIVATE ps2game)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
         target_sources(ps2run PRIVATE host/profile.cpp)
         target_compile_definitions(ps2run PRIVATE PS2_PROFILE)

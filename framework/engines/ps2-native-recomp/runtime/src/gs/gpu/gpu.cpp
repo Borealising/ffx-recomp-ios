@@ -11318,6 +11318,16 @@ static bool open_backend([[maybe_unused]] std::uint32_t backends, const char *na
     limits.maxStorageBufferBindingSize = supported.maxStorageBufferBindingSize;
     g_max_binding_bytes = supported.maxStorageBufferBindingSize;
     limits.maxBufferSize = supported.maxBufferSize;
+    // The raster layout uses eight storage buffers plus a dynamic uniform.
+    // wgpu can default to its four-buffer downlevel profile on Metal even
+    // when the adapter offers enough slots. Request exactly what we use.
+    constexpr std::uint32_t storage_buffers = 8;
+    if (supported.maxStorageBuffersPerShaderStage < storage_buffers) {
+        std::fprintf(stderr, "[gpu] raster needs %u storage buffers per stage, adapter offers %u\n",
+                     storage_buffers, supported.maxStorageBuffersPerShaderStage);
+        return give_up();
+    }
+    limits.maxStorageBuffersPerShaderStage = storage_buffers;
     WGPUDeviceDescriptor dd = WGPU_DEVICE_DESCRIPTOR_INIT;
     dd.requiredLimits = &limits;
     WGPUFeatureName features[4];

@@ -6,3 +6,9 @@
 *.ps1 text eol=crlf
 *.cmd text eol=crlf
 *.bat text eol=crlf
+
+# These source files retain the existing CRLF in the repository.
+host/stretch.cpp whitespace=cr-at-eol
+host/stretch.hpp whitespace=cr-at-eol
+recomp/codegen.cpp whitespace=cr-at-eol
+recomp/codegen.hpp whitespace=cr-at-eol

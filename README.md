@@ -1,5 +1,33 @@
 # FFX Recomp
 
+**iOS and iPadOS · 0.0.1 · Community test preview**
+
+This fork of [Squall1904/ffx-recomp](https://github.com/Squall1904/ffx-recomp) brings FFX Recomp to iPad.
+Build a personal copy on an Apple silicon Mac from your own supported PS2 disc. The app runs on the
+device using Metal, with touch controls and support for extended gamepads.
+
+**[Build and install](ios/README.md)** · [What to test](ios/TESTING.md) · [Report a result](https://github.com/Borealising/ffx-recomp-ios/issues/new?template=ios-test.yml) · [0.1 milestone](https://github.com/Borealising/ffx-recomp-ios/milestone/1)
+
+### Before you try it
+
+- **Source only.** You need Xcode, an iPad running iPadOS 17 or later and your own European or Japanese International PS2 ISO. Keep your app, disc, generated code and saves private. There is no public IPA.
+- **Early hardware testing.** The International edition launched on an iPad Pro with picture and sound. Quick Save and Quick Load passed a simulator check. Full progression, European editions and physical iPhones still need testing.
+- **Protect your progress.** Start with a test save. Back up the Saves folder in Files before changing builds. Deleting the app removes its local files.
+- **Picture quality.** This preview renders at 1×. The [0.1 plan](ios/ROADMAP.md) pairs a verified playthrough with selectable 2× internal resolution.
+
+### Credits and permissions
+
+Based on [FFX Recomp 1.0.14](https://github.com/Squall1904/ffx-recomp/tree/f51f1276ef30a46b243b06ae59a7433a48999aab) by Squall1904
+and the [ps2-native-recomp engine](https://github.com/exoteric33/ps2-native-recomp) by Samir Nuri and exoteric33.
+The iOS preview has its own version number. Report mobile issues in **this fork**.
+
+The [upstream license](LICENSE) permits GitHub forks and personal, non-commercial builds with your own copy of the game.
+Sharing a modified build requires written permission from Squall1904. See also the [third-party notices](THIRD-PARTY-NOTICES.md).
+Final Fantasy X is a trademark of Square Enix. This unofficial project has no affiliation with Square Enix or Sony.
+
+<details>
+<summary><strong>Original desktop README and acknowledgments</strong> (Windows instructions)</summary>
+
 **[Watch the trailer](https://youtu.be/1octkxx7dMU)** (YouTube, 4K 60 FPS)
 
 A native PC version of **Final Fantasy X** (PS2, European release, with the International content: Dark Aeons, Penance,
@@ -115,3 +143,5 @@ changed versions or builds, or using it commercially, needs permission. The deta
 - Third-party parts and their licenses: `THIRD-PARTY-NOTICES.md` (in a release: `THIRD-PARTY-NOTICES.txt`).
 
 Final Fantasy X is a trademark of Square Enix. This project is not made, endorsed or supported by Square Enix or Sony.
+
+</details>

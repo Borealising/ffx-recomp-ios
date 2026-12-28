@@ -32,6 +32,7 @@ struct CodegenOptions {
     // Not 0: the translation becomes a loadable library of the runner (runtime/src/ee_live.cpp) and table.cpp exports its
     // ps2_ee_live_stamp() and ps2_ee_live_init() instead of register_generated_code().
     std::uint64_t live_stamp = 0;
+    bool static_effects = false;  // a linked module table to add after the main program
     bool quiet = false;  // no line on stdout
 };
 

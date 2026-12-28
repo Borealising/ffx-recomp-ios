@@ -256,13 +256,28 @@ void SoundPipe::push(const std::int16_t *lr, std::size_t frames, double now) {
         }
         refill_.store(false, std::memory_order_relaxed);
         const std::vector<std::int16_t> quiet(static_cast<std::size_t>(config_.refill_ms * (kRate / 1000.0)) * 2, 0);
+        fade_after_refill_ = config_.stretch && !quiet.empty() ? kFade : 0;
         stretcher_.push(quiet.data(), quiet.size() / 2);  // (not in pushed_: the game did not make it)
     }
     if (static_cast<double>(stretcher_.head()) - position_.load(std::memory_order_relaxed) > kDropAbove + more_ms_ * (kRate / 1000.0)) {
         dropped_ += frames;
         return;
     }
-    const std::size_t took = stretcher_.push(lr, frames);
+    // On a load the consumer's fade-in lands in the refill silence. Ramp
+    // the actual boundary too, even if the SPU pushes several tiny blocks.
+    std::size_t took = 0;
+    if (fade_after_refill_) {
+        const auto n = std::min(frames, fade_after_refill_);
+        std::int16_t ramp[2 * kFade];
+        for (std::size_t i = 0; i < n; ++i) {
+            const float gain = (static_cast<float>(kFade - fade_after_refill_ + i) + 0.5f) / static_cast<float>(kFade);
+            for (int ch = 0; ch < 2; ++ch)
+                ramp[2 * i + ch] = static_cast<std::int16_t>(std::lrintf(lr[2 * i + ch] * gain));
+        }
+        took = stretcher_.push(ramp, n);
+        fade_after_refill_ -= took;
+    }
+    if (took < frames && !fade_after_refill_) took += stretcher_.push(lr + 2 * took, frames - took);
     pushed_ += took;
     dropped_ += frames - took;
 }
@@ -328,7 +343,7 @@ void SoundPipe::fade(std::int16_t *lr, std::size_t frames, bool in) {
     }
 }
 
-void SoundPipe::render(std::int16_t *out, std::size_t frames, double now, void (*overlay)(std::int16_t *, std::size_t)) {
+std::size_t SoundPipe::render(std::int16_t *out, std::size_t frames, double now, void (*overlay)(std::int16_t *, std::size_t)) {
     device_block_ms_.store(frames * 1000.0 / kRate, std::memory_order_relaxed);
     if (flush_.load(std::memory_order_acquire)) {
         stretcher_.flush();
@@ -405,6 +420,7 @@ void SoundPipe::render(std::int16_t *out, std::size_t frames, double now, void (
 
     tempo_.store(tempo, std::memory_order_relaxed);
     position_.store(stretcher_.position(), std::memory_order_relaxed);
+    if (!config_.collect_stats) return made;
     std::lock_guard<std::mutex> lock(stats_mutex_);
     stats_.played += made;
     if (playing_) stats_.silence += frames - made;
@@ -415,6 +431,7 @@ void SoundPipe::render(std::int16_t *out, std::size_t frames, double now, void (
     stats_.first = first_;
     stats_.last = now;
     stats_.consumed = stretcher_.position();
+    return made;
 }
 
 PipeStats SoundPipe::stats() const {

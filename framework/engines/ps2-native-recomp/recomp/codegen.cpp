@@ -1097,6 +1097,7 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
     const bool live = options.live_stamp != 0;
     header << "#pragma once\n\n" << (live ? "#define PS2_LIVE_EE 1\n" : "") << "#include \"ps2/generated.hpp\"\n\nnamespace gen {\n";
     if (live) table << "#define PS2_LIVE_EE 1\n#define PS2_LIVE_EE_DEFINE 1\n#include \"ps2/ee_live_abi.hpp\"\n";
+    if (options.static_effects) table << "#include \"ps2/ee_live.hpp\"\n";
     table << "#include \"units.hpp\"\n\nnamespace gen {\n\n";
     std::size_t written = 0, main_units = 0, module_count = 0;
     std::vector<std::string> unit_names;
@@ -1120,7 +1121,7 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
         for (const auto &[at, value] : t.checks) table << std::format("{}, {}, ", hex(at), hex(value));
         table << "};\n\n";
         modules << std::format("    {{\"{}\", {}, {}, {}checks, {}u, {}units, {}u}},\n", t.name, hex(t.fixed_base), hex(t.size), t.prefix, t.checks.size(), t.prefix, rows.size());
-        if (live && !t.soft.empty()) {
+        if ((live || options.static_effects) && !t.soft.empty()) {
             table << "const std::uint32_t " << t.prefix << "soft[] = {";
             for (const std::uint32_t word : t.soft) table << hex(word) << ", ";
             table << "};\n\n";
@@ -1147,6 +1148,15 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
         table << "    *count = " << module_count << "u;\n    return gen::kModules;\n}\n\n";
         table << "PS2_LIVE_EXPORT const std::uint32_t *ps2_ee_live_soft(std::uint32_t module, std::uint32_t *count) {\n    *count = 0;\n    switch (module) {\n"
               << soft_cases.str() << "    default: break;\n    }\n    return nullptr;\n}\n";
+    } else if (options.static_effects) {
+        if (!module_count || main_units) throw std::runtime_error("expected an effects-only translation");
+        table << "const ps2::SoftChecks kSoft[] = {\n";
+        for (const Translation &t : translations) {
+            if (t.soft.empty()) table << "    {},\n";
+            else table << std::format("    {{{}soft, {}u}},\n", t.prefix, t.soft.size());
+        }
+        table << "};\n}\n\nvoid register_generated_effects() { ps2::add_modules_ranked(gen::kModules, "
+              << module_count << "u, 1, gen::kSoft); }\n";
     } else {
         table << "}\n\nvoid register_generated_code() { ps2::register_units(gen::kUnits, " << main_units << "u);";
         if (module_count) table << " ps2::register_modules(gen::kModules, " << module_count << "u);";
