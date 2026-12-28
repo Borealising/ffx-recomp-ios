@@ -75,9 +75,14 @@ echo "-- 4. launcher"
 mkdir -p "$G/launcher/build"
 # o ícone do exe (launcher.ico, também em assets/icon/game.ico para a janela do jogo) entra pelo launcher.rc
 WR="$TC/bin/x86_64-w64-mingw32-windres.exe"; [ -f "$WR" ] || WR="$TC/bin/llvm-windres.exe"
-( cd "$G/launcher" && "$WR" launcher.rc -O coff -o launcher_res.o ) > "$L/launcher_res.txt" 2>&1 || { cat "$L/launcher_res.txt"; fail "ícone (windres)"; }
+# com o nome e a versão dentro do exe (Propriedades > Detalhes; um programa sem eles é tomado por vírus por alguns antivírus)
+V=$(tr -d '\r\n ' < "$G/release/VERSION")
+( cd "$G/launcher" && { tr -d '\r' < launcher.rc; echo; printf '%s\n' "1 VERSIONINFO" "FILEVERSION ${V//./,},0" "PRODUCTVERSION ${V//./,},0" "FILEOS 0x40004L" "FILETYPE 0x1L" BEGIN \
+  '  BLOCK "StringFileInfo"' "  BEGIN" '    BLOCK "040904b0"' "    BEGIN" '      VALUE "CompanyName", "Squall1904"' '      VALUE "FileDescription", "FFX Recomp"' "      VALUE \"FileVersion\", \"$V\"" \
+  '      VALUE "InternalName", "FFX Recomp"' '      VALUE "LegalCopyright", "Squall1904. See LICENSE.txt"' '      VALUE "OriginalFilename", "FFX Recomp.exe"' '      VALUE "ProductName", "FFX Recomp"' \
+  "      VALUE \"ProductVersion\", \"$V\"" "    END" "  END" '  BLOCK "VarFileInfo"' "  BEGIN" '    VALUE "Translation", 0x409, 1200' "  END" END; } > launcher_full.rc && "$WR" launcher_full.rc -O coff -o launcher_res.o && rm -f launcher_full.rc ) > "$L/launcher_res.txt" 2>&1 || { cat "$L/launcher_res.txt"; fail "ícone (windres)"; }
 cp -f "$G/launcher/launcher.ico" "$G/assets/icon/game.ico" || fail "copiar o ícone para assets/icon"
-"$TC/bin/clang++.exe" -O2 -DFFX_PAL -municode -mwindows -static "$G/launcher/launcher.cpp" "$G/launcher/launcher_res.o" -lgdiplus -lole32 -luuid -lshell32 \
+"$TC/bin/clang++.exe" -Os -s -DFFX_PAL -municode -mwindows -static "$G/launcher/launcher.cpp" "$G/launcher/launcher_res.o" -lgdiplus -lole32 -luuid -lshell32 \
   -o "$G/launcher/build/FFX Recomp.exe" > "$L/launcher.txt" 2>&1 || { cat "$L/launcher.txt"; fail "launcher"; }
 echo "launcher ok"
 
