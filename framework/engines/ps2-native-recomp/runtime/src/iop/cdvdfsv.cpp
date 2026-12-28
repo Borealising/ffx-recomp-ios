@@ -189,11 +189,14 @@ std::uint32_t stream_full() {
 std::uint64_t delay(std::uint32_t sectors) { return usec_to_cycles(400) + static_cast<std::uint64_t>(sectors) * usec_to_cycles(200); }
 
 void read_to_ee(std::uint32_t sector, std::uint32_t count, std::uint32_t dst) {
-    std::vector<std::uint8_t> data(static_cast<std::size_t>(count) * disc::kSector);
-    disc::read(sector, count, data.data());
     const std::uint32_t at = dst & (ps2::kRamSize - 1);
-    std::memcpy(ps2::g_ram + at, data.data(), std::min<std::size_t>(data.size(), ps2::kRamSize - at));
-    ps2::watch_span(at, static_cast<std::uint32_t>(std::min<std::size_t>(data.size(), ps2::kRamSize - at)), "cdvd:read");
+    const std::size_t size = static_cast<std::size_t>(count) * disc::kSector, fits = std::min<std::size_t>(size, ps2::kRamSize - at);
+    if (fits < size || !disc::read_ahead(sector, count, ps2::g_ram + at)) {
+        std::vector<std::uint8_t> data(size);
+        disc::read(sector, count, data.data());
+        std::memcpy(ps2::g_ram + at, data.data(), fits);
+    }
+    ps2::watch_span(at, static_cast<std::uint32_t>(fits), "cdvd:read");
 }
 
 }

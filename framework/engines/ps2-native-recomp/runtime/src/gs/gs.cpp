@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <stdexcept>
 #include <string>
@@ -838,10 +839,14 @@ int g_draw_path = 0;
 
 // Widescreen HUD: with a game's 16:9 patch (the 3D camera made wider, framework.md 5) the 2D the game draws itself (menus, HUD, text)
 // would be stretched like the rest of the picture. 2D shapes are drawn 3/4 as wide around the middle of the frame (and a narrow scissor
-// with them): the HUD keeps its 4:3 shape in the middle of the 16:9 picture. 2D = from the EE (PATH2/3), or from VU1 with one depth and
+// with them): the HUD keeps its 4:3 shape in the middle of the 16:9 picture. In 16:10 (Options::wide_10) it is 5/6 wherever this file says 3/4. A menu's page is 21/26 wide (lowered; 35/39). 2D = from the EE (PATH2/3), or from VU1 with one depth and
 // one Q on every vertex (FFX draws its windows there); textured only from the game's HUD textures (PS2_WIDE_HUD_TBP=lo-hi, hex block
 // numbers; FFX 3200-3FFF, which its 3D also uses, with perspective); and narrower than 95 % of the frame (fades, copies of the picture
-// and full-width backgrounds stay as they are). On while the picture is 16:9 or stretched. PS2_WIDE_HUD_LOG=1 lists each kind of shape.
+// and full-width backgrounds stay as they are). On while the picture is 16:9. PS2_WIDE_HUD_LOG=1 lists each kind of shape.
+// Not HUD, though it is 2D (2026-12-26): the shadows, glows, smoke and flares of the scene. The game puts them where its camera says, so they are right as
+// they are. They are tested against the scene's depth, or come textured on path 3; what a game draws over its picture is not tested, or always passes.
+// In a menu there is no scene (set_wide_scene): all of it is the page. The sphere grid of Final Fantasy X is drawn with depth tests and textures of its own,
+// stones larger than the screen included: squeezed whole, its spheres stay round, and what it draws beyond the 4:3 picture fills the sides.
 namespace {
 struct WideHud {
     bool on = false;
@@ -853,6 +858,14 @@ struct WideHud {
     }
 };
 const WideHud g_wide_hud;
+// What is squeezed for the wide picture (ten: 16:10, not 16:9), and what is let out again
+constexpr std::int64_t squeezed(bool ten, std::int64_t v) { return ten ? v * 5 / 6 : v * 3 / 4; }
+constexpr std::int64_t squeezed_up(bool ten, std::int64_t v) { return ten ? (v * 5 + 5) / 6 : (v * 3 + 3) / 4; }   // (rounded up)
+// The same downwards, for a picture that is cut at the top and the bottom (gpu.cpp crop_film): the console's TV gave its 416 lines the height of 448, so what is as wide as the wide screen
+// is 336 of them high in 16:9 (21/26), and 373 in 16:10 (35/39). With 3/4 and 5/6 the people were 7 % too thin (27/12)
+constexpr std::int64_t lowered(bool ten, std::int64_t v) { return ten ? v * 35 / 39 : v * 21 / 26; }
+constexpr std::int64_t lowered_up(bool ten, std::int64_t v) { return ten ? (v * 35 + 38) / 39 : (v * 21 + 25) / 26; }   // (rounded up)
+constexpr std::int64_t let_out(bool ten, std::int64_t v) { return ten ? v * 39 / 35 : v * 26 / 21; }
 
 // The shape's vertices squeezed into `out` (true), or false to draw them as they are.
 // PS2_WIDE_HUD_LOG=1: each kind of shape (path, primitive, textured, texture block, width in tenths of the scissor) once, for finding
@@ -922,18 +935,118 @@ std::int64_t shown_width(std::int64_t fbw) {
     return w < 64 || x + w > fbw + 64 ? fbw : std::min(w, fbw);
 }
 
+// The middle of the lines the TV shows, in lines of the frame buffer (0: the display says nothing usable)
+std::int64_t shown_middle_line() {
+    const std::uint64_t disp = g_display[1], fb = g_dispfb[1];
+    std::int64_t h = (static_cast<std::int64_t>((disp >> 44) & 0x7FFu) + 1) / (static_cast<std::int64_t>((disp >> 27) & 3u) + 1);
+    if ((g_smode2 & 3u) == 3u) h /= 2;   // interlaced, each field with every line of the frame buffer
+    return h < 64 ? 0 : static_cast<std::int64_t>((fb >> 43) & 0x7FFu) + h / 2;
+}
+
+extern std::uint64_t g_group_clock;
+std::atomic<std::uint32_t> g_scene_next{0};   // as the game's thread sets it: bit 0 the picture is a painting, bit 1 a menu, bit 2 one that goes on beyond the 4:3 picture, bit 3 the room is a painting, bit 4 one picture seen whole (bits 8-15: the light left at the sides, percent; bits 16-19: its band)
+std::uint32_t g_scene = 0;                    // the same for the pictures being drawn (drawing thread): it travels with the vblank
+void scene_starts(std::uint32_t bits) { g_scene = bits, ++g_group_clock; }
+// For each frame buffer, whether the picture in it was made for 4:3: a room that is a painting, or a film, which the processor uploads into the picture. It goes with
+// the picture to the screen (gpu.hpp DisplaySource), which can be from before the room changed or the film ended. Drawing thread only.
+std::array<bool, 512> g_flat_of{};
+std::array<std::uint64_t, 512> g_film_at{};   // the vblank of the last piece of a film
+std::uint32_t g_shown_fb[2] = {~0u, ~0u};     // the buffers that were on the screen last
+[[maybe_unused]] void wide_upload(const State &s) {
+    const std::uint32_t dbp = static_cast<std::uint32_t>(s.bitbltbuf >> 32) & 0x3FFFu, psm = static_cast<std::uint32_t>(s.bitbltbuf >> 56) & 0x3Fu;
+    std::uint32_t fbp = dbp >> 5;
+    if ((dbp & 31u) || (psm > 2u && psm != 0xAu) || (fbp != g_shown_fb[0] && fbp != g_shown_fb[1])) return;
+    // The second of the two buffers, written as the lines below the first (Final Fantasy X puts every second picture of a film there, from line 416 of the first)
+    const std::uint32_t at = fbp + (static_cast<std::uint32_t>(s.trxpos >> 48) & 0x7FFu) / (psm > 1u ? 64u : 32u) * (static_cast<std::uint32_t>(s.bitbltbuf >> 48) & 0x3Fu);
+    for (const std::uint32_t shown : g_shown_fb) if (shown != ~0u && shown > fbp && shown <= at) fbp = shown;
+    g_flat_of[fbp] = true, g_film_at[fbp] = g_group_clock;
+}
+[[maybe_unused]] bool shown_flat(std::uint32_t fbp) {   // the picture in this buffer goes to the screen
+    if (g_shown_fb[0] != fbp) g_shown_fb[1] = g_shown_fb[0], g_shown_fb[0] = fbp;
+    return g_flat_of[fbp];
+}
+std::atomic<std::uint32_t> g_as_is{0};                      // a bit for each path, primitive, and textured or not (wide_as_is)
+// Groups of the HUD that belong to a side of the wide screen, found by how the game draws them (drawing thread only; wide_hud, wide_hud_scissor):
+// - the small map, and the radar of a blitzball match: path 3, untextured, through a scissor of its own near a side of the picture. Its marks can stand out of it,
+//   and are drawn after it through the whole picture: what lies on it, or beside it, goes with it. It keeps a margin (rules.txt, corner).
+// - the bars of a blitzball match (a player's numbers, the time): sprites with a texture, on path 3, from the middle to the right side and past it. They reach the
+//   side of the wide screen too, and the name written beside a bar goes with it.
+struct Group {
+    int side = 0;                      // 1 left, 2 right (0: in the middle, the big map)
+    std::int64_t x0 = 0, x1 = 0, y0 = 0, y1 = 0;   // pixels of the frame buffer
+    std::uint64_t seen = 0;            // the vblank it was drawn in
+};
+Group g_corner, g_bars[8];
+// - the windows of the left half of a page that goes on beyond the 4:3 picture (the sphere grid: whose turn it is, what to do, the list of spheres). The game makes
+//   each darker first, a plain shape of an own way of mixing, then its frame, then what is in it. One that comes from outside of the 4:3 picture (its frame has no
+//   left side) would hang in the middle of nothing. All that lies on one goes with it.
+struct Pane { std::int64_t x0, x1, y0, y1; };
+Pane g_panes[8];
+int g_pane_count = 0;
+std::uint32_t g_pane_fb = ~0u;         // the picture they are in
+std::array<std::atomic<std::uint32_t>, 4> g_edge{};   // the bars of a page (wide_edge): the colour, bit 24 set, and the least height above it
+std::uint64_t g_group_clock = 0;       // vblanks, scene_starts
+int g_side = 0;                        // of the shape wide_hud looked at last, for its scissor
+std::int64_t g_side_in = 0, g_side_down = 0;
+std::atomic<int> g_corner_in{0}, g_corner_y{0};
+// The sides of a picture as wide as a menu's page (wide_hud): its edges go on to the sides of the wide screen. Three vertices for each triangle, or two for a sprite
+constexpr int kStrips = 64;
+Vertex g_wing[kStrips * 6];
+int g_wings = 0;
+bool g_wing_smooth = false;            // they lose light towards the side
+std::uint32_t g_wing_marks = 0;        // gpu::draw's marks for them: none, or the strips of a page that fills the screen
+std::uint32_t g_hud_marks = 0;         // and for the shape itself
+std::atomic<std::uint32_t> g_fill_depth{0};   // wide_fill: the depth such a page's picture is drawn at
+std::uint32_t g_fill_fb = ~0u;         // the picture being drawn is such a page
+Pane g_popups[4];                      // the windows over its middle: what lies on them stays with them
+struct Band { int top = 0, end = 0, left = 0, right = 0, low = 0; };   // wide_band
+Band g_band_of[15];
+int g_bands = 0;
+int g_popup_count = 0;
+struct Gather { std::uint32_t picture = 0; int from[2] = {}, to[2] = {}; };
+Gather g_gathers[4];                   // wide_gather
+int g_gather_count = 0;
+std::uint32_t g_gather_fb = ~0u;       // the picture being drawn is a page of those
+bool g_page_wide = false;              // the shape wide_hud looked at last is a page's: 21/26 wide, not 3/4 (its scissor too)
+bool g_smooth = false;                 // it is a copy of a picture, drawn larger: read between its samples, whatever the game's filter
+
 // The shape's vertices squeezed into `out` (true), or false to draw them as they are.
 [[gnu::noinline]] bool wide_hud(const State &s, int needed, Vertex *out) {
     // 16:9 only (stretch is the console's own picture, stretched); with bars on 2D screens those are shown in 4:3, as they are
-    if (!ps2::g_options.widescreen || ps2::g_options.stretch || (ps2::g_options.wide_bars && g_screen_2d.load(std::memory_order_relaxed))) return false;
+    if (!ps2::g_options.widescreen || ps2::g_options.stretch) return false;
+    if (ps2::g_options.wide_bars && (g_screen_2d.load(std::memory_order_relaxed) || (g_scene & 1u))) return false;
+    const bool ten = ps2::g_options.wide_10;
     const std::uint64_t pm = (s.prmodecont & 1u) ? s.prim : s.prmode;
     const Context &c = s.ctx[(pm >> 9) & 1u];
+    const std::uint32_t fbp = static_cast<std::uint32_t>(c.frame) & 0x1FFu;
+    static std::uint64_t marked = 0;
+    static std::uint32_t marked_fb = ~0u;
+    if (marked != g_group_clock || marked_fb != fbp) {   // the picture in this buffer is drawn as this scene is (not a film with something on it)
+        marked = g_group_clock, marked_fb = fbp;
+        if (g_group_clock - g_film_at[fbp] > 8) g_flat_of[fbp] = g_scene & 1u;
+    }
     wide_hud_log(s, needed, pm, c);
-    // 2D from VU1 (FFX draws its windows there, with the same depth test as the 3D): one depth and one Q on every vertex
-    bool flat = true;
-    for (int i = 1; i < needed; ++i) flat &= s.queue[i].z == s.queue[0].z && s.queue[i].q == s.queue[0].q;
-    if (g_draw_path == 1 && !flat) return false;
-    if ((pm >> 4) & 1u) {  // textured: only the HUD's textures
+    g_page_wide = g_smooth = false;
+    if (g_draw_path == 1) return false;                                                // from VU1: put there by the game's camera
+    const bool textured = (pm >> 4) & 1u, tested = (c.test >> 16) & 1u, spread = g_scene & 4u;
+    const bool uv = (pm >> 8) & 1u, page = (g_scene & 2u) && (spread || g_draw_path != 3 || (textured && uv));   // (what else comes on path 3 is the room's, drawn again while a menu closes)
+    const std::uint32_t depth = static_cast<std::uint32_t>(c.test >> 17) & 3u, prim = static_cast<std::uint32_t>(s.prim) & 7u;
+    const std::uint32_t psm = static_cast<std::uint32_t>(c.tex0 >> 20) & 0x3Fu;
+    const bool palette = textured && (psm & 7u) >= 3u;
+    bool over = g_draw_path == 3 && palette && depth == 1u;   // drawn over the picture whatever is in it, at no depth: the bars of blitzball (sprites), the reels of an overdrive
+    for (int i = 0; i < needed; ++i) over &= s.queue[i].z == 0;
+    const bool sprite = over && prim == 6u;
+    const bool one = (g_scene & 16u) && !page && g_draw_path == 3 && textured && uv && palette && prim == 4u;   // the picture of a room that is one picture
+    bool level = true;
+    for (int i = 1; i < needed; ++i) level &= s.queue[i].z == s.queue[0].z;
+    const bool window = (g_scene & 32u) && g_draw_path == 3 && textured && uv && palette && prim == 4u && depth == 2u && level;   // of a menu over a map
+    if (!page && !one && !window) {
+        if (tested && (depth >= 2u || (g_draw_path == 3 && textured && !over))) return false;   // the scene's own 2D
+        if (g_as_is.load(std::memory_order_relaxed) >> ((static_cast<std::uint32_t>(g_draw_path) & 1u) << 4 | prim << 1 | (textured ? 1u : 0u)) & 1u) return false;
+    }
+    const bool copy = (g_scene & 10u) == 10u && textured && uv && !palette;   // the last picture of a room that is a painting, over a menu that comes or goes
+    if (g_scene & 8u && page && !spread && g_draw_path == 3 && prim == 4u && palette && tested && depth >= 2u) return g_flat_of[fbp] = true, false;   // the painting itself: this picture is cut, and the page with it
+    if (textured && !(palette && (page || over || one || window)) && !copy) {  // only the HUD's textures (a menu: all that have a palette)
         const std::uint32_t tbp = static_cast<std::uint32_t>(c.tex0) & 0x3FFFu;
         if (tbp < g_wide_hud.lo || tbp > g_wide_hud.hi) return false;
     }
@@ -942,13 +1055,244 @@ std::int64_t shown_width(std::int64_t fbw) {
     const std::int64_t center = static_cast<std::int64_t>(c.xyoffset & 0xFFFFu) + shown_middle(fbw) * 16, width = shown_width(fbw) * 16;
     std::int64_t lo = INT64_MAX, hi = INT64_MIN;
     for (int i = 0; i < needed; ++i) lo = std::min<std::int64_t>(lo, s.queue[i].x), hi = std::max<std::int64_t>(hi, s.queue[i].x);
-    if ((hi - lo) * 20 >= width * 19) return false;  // full width: fades, copies of the picture, backgrounds (the help box, 86 %, is HUD)
-    // untextured areas nearly as wide (the sphere grid's shades, 90 %): backgrounds too; lines (HP bars, underlines) stay HUD
-    if (!((pm >> 4) & 1u) && (s.prim & 7u) >= 3u && (hi - lo) * 20 >= width * 17) return false;
+    // from side to side of the 4:3 picture: fades, copies of the picture, backgrounds (a menu's are plain; its pictures as wide as that are part of the page)
+    const std::int64_t line = shown_middle_line(), top_y = static_cast<std::int64_t>((c.xyoffset >> 32) & 0xFFFFu), middle = !ps2::g_options.wide_bars && line ? top_y + line * 16 : 0;
+    std::int64_t top = INT64_MAX, low = INT64_MIN;
+    for (int i = 0; i < needed; ++i) top = std::min<std::int64_t>(top, s.queue[i].y), low = std::max<std::int64_t>(low, s.queue[i].y);
+    const bool whole = lo <= center - width / 2 + 32 && hi >= center + width / 2 - 32, all = top <= top_y + 32 && low >= top_y + line * 32 - 32;
+    if (whole && all && !((pm >> 6) & 1u)) g_flat_of[fbp] = g_scene & 1u, g_film_at[fbp] = 0;   // a picture starts
+    const bool cut = middle && g_flat_of[fbp];   // it will be cut at the top and the bottom
+    if (copy) {   // that picture was cut, a menu's is not: as much larger here
+        if (!whole || !middle || cut) return false;
+        for (int i = 0; i < needed; ++i) out[i] = s.queue[i], out[i].y = static_cast<std::uint32_t>(std::clamp<std::int64_t>(middle + let_out(ten, static_cast<std::int64_t>(s.queue[i].y) - middle), 0, 0xFFFF));
+#ifdef PS2_GPU
+        g_hud_marks = 0;
+        if (prim == 6u) {   // (in strips of 32 lines, read point by point: larger, that showed as blocks. Read between their samples: from the texels' middle, and an eighth of one inside the strip, or it reads past its end)
+            const int first = s.queue[0].v <= s.queue[1].v ? 0 : 1;
+            for (int i = 0; i < 2; ++i) out[i].u = static_cast<decltype(out[i].u)>(out[i].u + 8), out[i].v = static_cast<decltype(out[i].v)>(out[i].v + (i == first ? 10 : 6));
+            g_hud_marks = gpu::kFine | gpu::kOpen | (ten ? gpu::kTen : 0u), g_smooth = true;
+        }
+#endif
+        return g_side = 0, true;
+    }
+    const auto lower = [&](std::uint32_t y) { return static_cast<std::uint32_t>(std::clamp<std::int64_t>(middle + lowered(ten, static_cast<std::int64_t>(y) - middle), 0, 0xFFFF)); };
+    if (one && !whole) return false;
+    const Gather *gather = nullptr;
+    if (page && whole && all) {   // a page's background starts it anew
+        const std::uint32_t at = g_fill_depth.load(std::memory_order_relaxed);
+        bool fill = at && textured && palette && tested && s.queue[0].z == at;
+        if (fill) {
+            const std::uint32_t mark = static_cast<std::uint32_t>(c.tex0) & 0x3FFFu;
+            for (int i = 0; i < g_gather_count; ++i) if (g_gathers[i].picture == mark) gather = &g_gathers[i];
+            if (!gather && g_gather_fb == fbp) fill = false;   // (another one over it: the controller, in the help)
+            static const bool log = std::getenv("PS2_WIDE_HUD_LOG") != nullptr;
+            static std::uint32_t last = 0;
+            if (log && last != mark) last = mark, std::fprintf(stderr, "[fill] f%llu a page's picture at 0x%04X%s\n", static_cast<unsigned long long>(frames_run()), mark, gather ? ": what lies on it stays in the middle" : "");
+        }
+        if (fill || !textured) g_fill_fb = fill && !gather ? fbp : ~0u, g_gather_fb = gather ? fbp : ~0u, g_popup_count = 0;
+    }
+    const bool fill = page && !spread && g_fill_fb == fbp, gathered = page && !spread && g_gather_fb == fbp;
+    g_page_wide = page && !fill;
+    const auto narrow = [&](std::int64_t v) { return g_page_wide ? lowered(ten, v) : squeezed(ten, v); };
+#ifdef PS2_GPU
+    g_hud_marks = gpu::kFine | (cut ? gpu::kLow : 0u) | (ten ? gpu::kTen : 0u) | (g_page_wide ? gpu::kPage : 0u);
+#endif
+    if (whole && !(page && textured) && !one && !window) {
+        if (!page || !cut || all) return false;
+        for (int i = 0; i < needed; ++i) out[i] = s.queue[i], out[i].y = lower(s.queue[i].y);
+        return g_side = 0, true;
+    }
+    if (page && !spread && (hi <= center - width / 2 || lo >= center + width / 2)) {   // a window waiting outside the picture
+        for (int i = 0; i < needed; ++i) out[i] = s.queue[i], out[i].x = 0;
+        return g_side = 0, true;
+    }
+    g_side = 0, g_side_in = 0, g_side_down = 0;
+    if (page && spread && g_draw_path != 1) {
+        const std::int64_t ox = static_cast<std::int64_t>(c.xyoffset & 0xFFFFu), oy = static_cast<std::int64_t>((c.xyoffset >> 32) & 0xFFFFu), half = width / 32, mid = (center - ox) / 16, left = mid - half;
+        const Pane box = {(lo - ox) / 16, (hi - ox) / 16, (top - oy) / 16, (low - oy) / 16};
+        if (g_pane_fb != fbp) g_pane_fb = fbp, g_pane_count = 0;   // another picture
+        if (g_draw_path == 3 && !textured && prim >= 3u && prim <= 5u && ((pm >> 6) & 1u) && (c.alpha & 0xFFu) == 0x42u) {   // makes what is there darker: a window
+            if ((box.x0 + box.x1) / 2 < mid - half / 8) {
+                Pane *to = nullptr;
+                for (int i = 0; i < g_pane_count; ++i)   // the other half of the same one, or both come from outside: the name, the picture and the level
+                    if (Pane &p = g_panes[i]; (p.x0 <= left + 1 && box.x0 <= left + 1) || (p.x0 == box.x0 && p.x1 == box.x1 && p.y0 == box.y0 && p.y1 == box.y1)) to = &p;
+                if (to) *to = {std::min(to->x0, box.x0), std::max(to->x1, box.x1), std::min(to->y0, box.y0), std::max(to->y1, box.y1)};
+                else if (g_pane_count < 8) g_panes[g_pane_count++] = box;
+                g_side = 1;
+            }
+        } else {
+            const std::int64_t x = (box.x0 + box.x1) / 2, y = (box.y0 + box.y1) / 2;
+            for (int i = 0; i < g_pane_count && !g_side; ++i)
+                if (const Pane &p = g_panes[i]; x > p.x0 - 16 && x < p.x1 + 16 && y > p.y0 - 16 && y < p.y1 + 16) g_side = 1;
+        }
+    } else if (fill && !whole) {   // a page that fills the screen: the left half's things to the left side, the right half's to the right side
+        const std::int64_t half = width / 32, left = (lo - center) / 16 + half, right = (hi - center) / 16 + half, y0 = (top - top_y) / 16, y1 = (low - top_y) / 16, x = (left + right) / 2, y = (y0 + y1) / 2;
+        bool popup = false;
+        for (int i = 0; i < g_popup_count; ++i) if (const Pane &p = g_popups[i]; x >= p.x0 && x <= p.x1 && y >= p.y0 - 2 && y <= p.y1 + 2) popup = true;
+        if (!popup && prim >= 3u && right - left >= 200 && y1 - y0 >= 50 && y0 > 36) {   // a window over the page (nothing else on it is as large: a name with its number is 44 lines high): in the middle, also while it comes in from the side
+            popup = true;
+            if (g_popup_count < 4) g_popups[g_popup_count++] = {left, right, y0, y1};
+        }
+        const std::int64_t to_right = y1 <= 44 ? half + half * 7 / 32 : y0 >= line * 2 - 40 ? width / 16 : half + 2;   // (the help's line and the keys' line begin at the left and can go beyond the middle)
+        g_side = popup ? 0 : x < to_right ? 1 : 2;
+    } else if (g_scene & 32u) {   // a menu over a map: its windows, the help's line, and the numbers beside them
+        if (window || (low - top_y) / 16 <= 48 || (hi - center) / 16 + width / 32 <= width * 7 / 512) g_side = 1;
+    } else if (!page && !one) {
+        const std::int64_t ox = static_cast<std::int64_t>(c.xyoffset & 0xFFFFu), oy = static_cast<std::int64_t>((c.xyoffset >> 32) & 0xFFFFu), half = width / 32, mid = (center - ox) / 16;
+        const std::int64_t x0 = static_cast<std::int64_t>(c.scissor & 0x7FFu), x1 = static_cast<std::int64_t>((c.scissor >> 16) & 0x7FFu);
+        const std::int64_t y0 = static_cast<std::int64_t>((c.scissor >> 32) & 0x7FFu), y1 = static_cast<std::int64_t>((c.scissor >> 48) & 0x7FFu), lines = line;
+        const bool own = x1 - x0 < half && y1 - y0 < lines && lines;   // a scissor of its own
+        const std::int64_t left = (lo - ox) / 16, y = ((top + low) / 2 - oy) / 16;
+        const auto fresh = [](const Group &g) { return g.side && g_group_clock - g.seen < 3; };
+        if (g_draw_path == 3 && !textured && g_corner_in.load(std::memory_order_relaxed)) {
+            if (own) {
+                const std::int64_t at = (x0 + x1) / 2 - mid;
+                g_corner = {at < -half / 4 ? 1 : at > half / 4 ? 2 : 0, x0, x1, y0, y1, g_group_clock};
+                g_side = g_corner.side;
+            } else if (const std::int64_t x = ((lo + hi) / 2 - ox) / 16; fresh(g_corner) && x > g_corner.x0 - 32 && x < g_corner.x1 + 32 && y > g_corner.y0 - 32 && y < g_corner.y1 + 32) g_side = g_corner.side;
+            if (g_side) g_side_in = g_corner_in.load(std::memory_order_relaxed), g_side_down = (g_corner.y0 + g_corner.y1) / 2 < lines ? g_corner_y.load(std::memory_order_relaxed) : -g_corner_y.load(std::memory_order_relaxed);
+        } else if (sprite && lo > center && hi >= center + width / 2) {
+            Group *to = &g_bars[0];
+            for (Group &g : g_bars) if (g.side && g.y0 == (top - oy) / 16) { to = &g; break; } else if (!fresh(g)) to = &g;
+            *to = {2, left, (hi - ox) / 16, (top - oy) / 16, (low - oy) / 16, g_group_clock}, g_side = 2;
+        } else if (sprite || (g_draw_path == 2 && own)) {
+            for (const Group &g : g_bars)
+                if (fresh(g) && (sprite ? left > g.x0 - 32 && y > g.y0 - 4 && y < g.y1 + 4 : x1 > g.x0 - 16 && x1 < g.x0 + 64 && y0 < g.y1 && y1 > g.y0)) g_side = 2;
+        }
+    }
+    const std::int64_t to = g_side == 1 ? center - width / 2 : g_side == 2 ? center + width / 2 : center;   // the point that stays where it is
+    const std::int64_t from = g_side == 1 ? to - g_side_in * 16 : g_side == 2 ? to + g_side_in * 16 : to;
     for (int i = 0; i < needed; ++i) {
         out[i] = s.queue[i];
-        const std::int64_t x = center + (static_cast<std::int64_t>(s.queue[i].x) - center) * 3 / 4;
+        const std::int64_t x = to + narrow(static_cast<std::int64_t>(s.queue[i].x) - from);
+        if (g_side_down) out[i].y = static_cast<std::uint32_t>(std::clamp<std::int64_t>(static_cast<std::int64_t>(s.queue[i].y) + g_side_down * 16, 0, 0xFFFF));
         out[i].x = static_cast<std::uint32_t>(std::clamp<std::int64_t>(x, 0, 0xFFFF));
+        if (cut) out[i].y = lower(out[i].y);
+    }
+    if (page && !spread && !textured && !whole) {   // the bars that part a page
+        const std::int64_t left = center - width / 2, right = center + width / 2;
+        const auto colour = [&](int i) { return static_cast<std::uint32_t>(s.queue[i].r) << 16 | static_cast<std::uint32_t>(s.queue[i].g) << 8 | s.queue[i].b; };
+        const std::uint32_t rgb = colour(0);
+        bool plain = lo <= left + 16 || hi >= right - 16, bar = false;
+        for (int i = 1; i < needed; ++i) plain &= colour(i) == rgb;
+        if (plain) for (const auto &e : g_edge) if (const std::uint32_t v = e.load(std::memory_order_relaxed); (v & 0x1FFFFFFu) == (rgb | 1u << 24)) bar |= low - top >= static_cast<std::int64_t>(v >> 25) * 16;
+        if (bar)
+            for (int i = 0; i < needed; ++i)   // (they grow from side to side when a page opens: the last quarter of the way makes up for the margin)
+                if (const std::int64_t x = s.queue[i].x; x <= left + 16) out[i].x = static_cast<std::uint32_t>(left);
+                else if (x > right - width / 4) {
+                    const std::int64_t past = x - (right - width / 4);
+                    out[i].x = static_cast<std::uint32_t>(std::min(right, center + narrow(width / 4) + past * 2 - narrow(past)));
+                }
+        if (static const bool log = std::getenv("PS2_WIDE_HUD_LOG") != nullptr; log && plain && !bar) {
+            static std::vector<std::uint64_t> seen;
+            const std::uint64_t key = static_cast<std::uint64_t>(rgb) << 40 | static_cast<std::uint64_t>((lo - static_cast<std::int64_t>(c.xyoffset & 0xFFFFu)) / 16 & 0xFFF) << 24 | static_cast<std::uint64_t>((hi - static_cast<std::int64_t>(c.xyoffset & 0xFFFFu)) / 16 & 0xFFF) << 12 | static_cast<std::uint64_t>((top - top_y) / 16 & 0xFFF);
+            if (std::find(seen.begin(), seen.end(), key) == seen.end() && seen.size() < 2000)
+                seen.push_back(key), std::fprintf(stderr, "[bar] f%llu path %d prim %u colour %06X %02X, %lld,%lld-%lld,%lld\n", static_cast<unsigned long long>(frames_run()), g_draw_path, prim, rgb, s.queue[0].a,
+                    static_cast<long long>((lo - static_cast<std::int64_t>(c.xyoffset & 0xFFFFu)) / 16), static_cast<long long>((top - top_y) / 16), static_cast<long long>((hi - static_cast<std::int64_t>(c.xyoffset & 0xFFFFu)) / 16), static_cast<long long>((low - top_y) / 16));
+        }
+    }
+    if (gathered && !(whole && textured)) {   // what ends at a side of the console's picture, and is of one colour there, goes on to the side of the screen
+        std::int64_t u0 = INT64_MAX, u1 = INT64_MIN;
+        for (int i = 0; i < needed; ++i) u0 = std::min<std::int64_t>(u0, s.queue[i].u), u1 = std::max<std::int64_t>(u1, s.queue[i].u);
+        if (!textured || (uv && (u1 - u0) * 4 <= hi - lo))
+            for (int i = 0; i < needed; ++i)
+                if (const std::int64_t x = s.queue[i].x; x <= center - width / 2 + 32) out[i].x = static_cast<std::uint32_t>(center - width / 2);
+                else if (x >= center + width / 2 - 32) out[i].x = static_cast<std::uint32_t>(center + width / 2);
+    }
+    g_wing_smooth = false, g_wing_marks = 0;
+    if (whole && (fill || gather) && textured && all && prim == 6u) {   // the picture of a page that fills the screen: in strips, 3/4 wide at the sides (as all else) and 5/4 in the middle (16:10: 5/6 and 7/6)
+        const Vertex &a = s.queue[0], &b = s.queue[1];
+        const double x0 = static_cast<double>(a.x), x1 = static_cast<double>(b.x), left = static_cast<double>(center - width / 2), w = static_cast<double>(width), more = ten ? 1.0 / 6 : 0.25;
+        const double part = ten ? 35.0 / 39 : 21.0 / 26;
+        const auto grown = [](double x) { x = std::clamp(x, 0.0, 1.0); return x - std::sin(2 * 3.14159265358979 * x) / (2 * 3.14159265358979); };   // from 0 to 1, slowly at both ends
+        const auto wide = [&](double x) {
+            const double t = (x - left) / w, at = (x - left) / 16;
+            if (gather && gather->to[1] > gather->from[1])   // as wide as what lies on it, but for two bands
+                return left + w * (part * t + (1 - part) / 2 * (grown((at - gather->from[0]) / (gather->to[0] - gather->from[0])) + grown((at - gather->from[1]) / (gather->to[1] - gather->from[1]))));
+            return left + w * (t - more / (2 * 3.14159265358979) * std::sin(2 * 3.14159265358979 * t));
+        };
+        double u0 = a.u, u1 = b.u, before = wide(x0);
+        for (int i = 0; i < kStrips; ++i) {
+            Vertex *v = g_wing + i * 2;
+            v[0] = a, v[1] = b;
+            const double t0 = static_cast<double>(i) / kStrips, t1 = static_cast<double>(i + 1) / kStrips;
+            double after = wide(x0 + (x1 - x0) * t1);
+            if (i == 0 && std::fabs(x0 - left) <= 32) before = left;   // (the game leaves the last column empty)
+            if (i == kStrips - 1 && std::fabs(x1 - left - w) <= 32) after = left + w;
+            v[0].x = static_cast<std::uint32_t>(std::lround(before)), v[1].x = static_cast<std::uint32_t>(std::lround(after)), before = after;
+            v[0].u = static_cast<decltype(v[0].u)>(std::lround(u0 + (u1 - u0) * t0)), v[1].u = static_cast<decltype(v[1].u)>(std::lround(u0 + (u1 - u0) * t1));
+        }
+        g_wings = kStrips * 2;
+#ifdef PS2_GPU
+        g_wing_marks = gpu::kFine | gpu::kOpen | (ten ? gpu::kTen : 0u);
+#endif
+        for (int i = 0; i < needed; ++i) out[i].x = out[0].x;   // (nothing: the strips draw it)
+        return true;
+    }
+    if (whole && ((page && !spread) || one)) {   // a picture as wide as the page
+        const std::uint32_t half_texel = 8u, left = static_cast<std::uint32_t>(center - width / 2), right = static_cast<std::uint32_t>(center + width / 2);
+        const Band *band = one && (g_scene >> 16 & 15u) ? &g_band_of[(g_scene >> 16 & 15u) - 1] : nullptr;
+        const std::uint32_t light = one ? (g_scene >> 8) & 0xFFu : 100u, deep = band ? 2u * 16u : light < 100u ? 4u * 16u : 0u, inside = band || light < 100u ? 3u * 16u : 0u;   // one that fades out, or has a band: what is just inside the edge, drawn out, not only the edge; and not the last texels, dark on the title
+        g_wing_smooth = light < 100u;
+#ifdef PS2_GPU
+        g_wing_marks = g_hud_marks;   // (they start where the picture ends, between two pixels of the console: covered by the same measure, or a column between them stays empty)
+#endif
+        const float texel = 0.5f / static_cast<float>(1u << std::min<std::uint32_t>(10u, static_cast<std::uint32_t>(c.tex0 >> 26) & 15u));
+        for (const bool second : {false, true}) {
+            const std::uint32_t edge = static_cast<std::uint32_t>(second ? hi : lo), out_to = second ? right : left;
+            Vertex e[3];   // the edge's ends, inside the picture by half a texel
+            int n = 0;
+            for (int i = 0; i < needed && n < 2; ++i) {
+                if (prim != 6u && s.queue[i].x != edge) continue;
+                e[n] = out[i];
+                if (prim == 6u) {   // a sprite: both corners at this edge
+                    const Vertex &at = s.queue[s.queue[0].x == edge ? 0 : 1];
+                    e[n].u = at.u, e[n].s = at.s * (at.q ? out[i].q / at.q : 1.0f), e[n].x = out[s.queue[0].x == edge ? 0 : 1].x;
+                }
+                e[n].u = second ? e[n].u - std::min(e[n].u, half_texel) : e[n].u + half_texel, e[n].s += (second ? -texel : texel) * e[n].q;
+                ++n;
+            }
+            if (n < 2) continue;
+            Vertex *w = g_wing + g_wings;
+            if (prim == 6u) w[0] = e[0], w[1] = e[1], w[second ? 1 : 0].x = out_to, g_wings += 2;
+            else {
+                const std::uint32_t in = static_cast<std::uint32_t>(squeezed(ten, inside));
+                for (Vertex &v : e) v.x = second ? v.x - in : v.x + in, v.u = second ? v.u - std::min(v.u, inside) : v.u + inside;
+                w[0] = e[0], w[1] = e[1], w[2] = e[0], w[5] = e[1];
+                for (Vertex *v : {&w[2], &w[5]}) {
+                    v->x = out_to, v->u = second ? v->u - std::min(v->u, deep) : v->u + deep;
+                    v->r = static_cast<std::uint8_t>(v->r * light / 100u), v->g = static_cast<std::uint8_t>(v->g * light / 100u), v->b = static_cast<std::uint8_t>(v->b * light / 100u);
+                }
+                w[3] = e[1], w[4] = w[2], g_wings += 6;
+            }
+        }
+        if (band && needed == 3) {   // over each half of the picture (a triangle): the second covers what the first was given
+            double u0 = 0, u1 = 0, v0 = 0, v1 = 0;   // how the picture lies: upright, its corners at the corners
+            bool upright = true;
+            for (int i = 0; i < 3; ++i) {
+                const Vertex &p = s.queue[i];
+                (p.x == static_cast<std::uint32_t>(lo) ? u0 : u1) = p.u, (p.y == static_cast<std::uint32_t>(top) ? v0 : v1) = p.v;
+                upright &= (p.x == static_cast<std::uint32_t>(lo) || p.x == static_cast<std::uint32_t>(hi)) && (p.y == static_cast<std::uint32_t>(top) || p.y == static_cast<std::uint32_t>(low));
+            }
+            if (upright && u1 > u0 && v0 <= band->top * 16 && v1 >= band->end * 16) {
+                const double share = ten ? 5.0 / 6 : 0.75, mid = static_cast<double>(center);
+                const auto across = [&](double column) { return mid + (static_cast<double>(lo) + static_cast<double>(hi - lo) * (column * 16 - u0) / (u1 - u0) - mid) * share; };
+                const auto down = [&](double line) { return static_cast<double>(top) + static_cast<double>(low - top) * (line * 16 - v0) / (v1 - v0); };
+                const auto piece = [&](double x0, double x1, double line0, double line1, double a0, double a1, double b0, double b1) {   // its place, and the columns and lines of the picture in it
+                    for (int i = 0; i < 6; ++i) {
+                        const bool r = i == 1 || i == 3 || i == 5, d = i == 2 || i >= 4;
+                        Vertex &v = g_wing[g_wings++] = out[0];
+                        v.x = static_cast<std::uint32_t>(std::lround(r ? x1 : x0)), v.y = static_cast<std::uint32_t>(std::lround(down(d ? line1 : line0)));
+                        v.u = static_cast<decltype(v.u)>(std::lround((r ? a1 : a0) * 16)), v.v = static_cast<decltype(v.v)>(std::lround((d ? b1 : b0) * 16));
+                    }
+                };
+                const double first = u0 / 16 + 1, last = u1 / 16 - 1, from = static_cast<double>(left), to_x = static_cast<double>(right);
+                const int below = band->right > band->left ? band->low : band->top;
+                if (below > band->top) piece(from, to_x, band->top, below, first, last, 2 * below - band->top, below);   // where something stands into it: the lines under that, the other way up
+                piece(from, to_x, below, band->end, first, last, below, band->end);
+                if (below > band->top) piece(across(band->left), across(band->right), band->top, below, band->left, band->right, band->top, below);
+            }
+        }
     }
     return true;
 }
@@ -960,16 +1304,61 @@ std::int64_t shown_width(std::int64_t fbw) {
     Context &c = s.ctx[(pm >> 9) & 1u];
     const std::int64_t fbw = std::max<std::int64_t>(1, static_cast<std::int64_t>((c.frame >> 16) & 0x3Fu)) * 64, mid = shown_middle(fbw);
     const std::int64_t x0 = static_cast<std::int64_t>(c.scissor & 0x7FFu), x1 = static_cast<std::int64_t>((c.scissor >> 16) & 0x7FFu);
-    if (x0 <= 0 && x1 >= fbw - 1) return nullptr;
-    const std::int64_t n0 = std::clamp<std::int64_t>(mid + (x0 - mid) * 3 / 4, 0, 2047), n1 = std::clamp<std::int64_t>(mid + ((x1 + 1 - mid) * 3 + 3) / 4 - 1, 0, 2047);
+    const std::int64_t line = !ps2::g_options.wide_bars && g_flat_of[static_cast<std::uint32_t>(c.frame) & 0x1FFu] ? shown_middle_line() : 0, half = shown_width(fbw) / 2;
+    std::int64_t y0 = static_cast<std::int64_t>((c.scissor >> 32) & 0x7FFu), y1 = static_cast<std::int64_t>((c.scissor >> 48) & 0x7FFu);
+    const bool ten = ps2::g_options.wide_10;
+    const bool all_l = x0 <= std::max<std::int64_t>(0, mid - half), all_r = x1 >= std::min(fbw, mid + half) - 1, all_y = !line || (y0 <= 0 && y1 >= line * 2 - 1);
+    if (all_l && all_r && all_y) return nullptr;
+    const auto narrow = [&](std::int64_t v) { return g_page_wide ? lowered(ten, v) : squeezed(ten, v); };
+    const auto narrow_up = [&](std::int64_t v) { return g_page_wide ? lowered_up(ten, v) : squeezed_up(ten, v); };
+    std::int64_t n0 = all_l ? x0 : std::clamp<std::int64_t>(mid + narrow(x0 - mid), 0, 2047), n1 = all_r ? x1 : std::clamp<std::int64_t>(mid + narrow_up(x1 + 1 - mid) - 1, 0, 2047);
+    if (g_side && !(all_l && all_r)) {   // of a side (wide_hud has just looked at the shape)
+        const std::int64_t to = g_side == 1 ? mid - half : mid + half, from = g_side == 1 ? to - g_side_in : to + g_side_in;
+        n0 = std::clamp<std::int64_t>(to + narrow(x0 - from), 0, 2047), n1 = std::clamp<std::int64_t>(to + narrow_up(x1 + 1 - from) - 1, 0, 2047);
+        y0 = std::clamp<std::int64_t>(y0 + g_side_down, 0, 2047), y1 = std::clamp<std::int64_t>(y1 + g_side_down, 0, 2047);
+    }
+    if (!all_y) y0 = std::clamp<std::int64_t>(line + lowered(ten, y0 - line), 0, 2047), y1 = std::clamp<std::int64_t>(line + lowered_up(ten, y1 + 1 - line) - 1, 0, 2047);
     saved = c.scissor;
-    c.scissor = (c.scissor & ~0x07FF07FFull) | static_cast<std::uint64_t>(n0) | static_cast<std::uint64_t>(n1) << 16;
+    c.scissor = (c.scissor & ~0x07FF07FF07FF07FFull) | static_cast<std::uint64_t>(n0) | static_cast<std::uint64_t>(n1) << 16 | static_cast<std::uint64_t>(y0) << 32 | static_cast<std::uint64_t>(y1) << 48;
     ++g_setup_generation;
     return &c;
 }
 }
 
+// The sides of a picture as wide as a menu's page (wide_hud, g_wing)
+[[gnu::noinline]] void wide_wings(State &s, int needed) {
+    std::uint64_t &pm = (s.prmodecont & 1u) ? s.prim : s.prmode;
+    const std::uint64_t was = pm;
+    if (g_wing_smooth) pm |= 8u, ++g_setup_generation;   // a colour of its own at each corner
+    for (int i = 0; i < g_wings; i += needed) {
+        if (cpu_raster()) raster::draw(s, g_wing + i, needed);
+#ifdef PS2_GPU
+        if (gpu_on()) gpu::g_marks = g_wing_marks, gpu::draw(s, g_wing + i, needed), gpu::g_marks = 0;
+#endif
+    }
+    g_wings = 0;
+    if (g_wing_smooth) pm = was, ++g_setup_generation;
+}
+
 bool screen_2d() { return g_wide_hud.on && g_screen_2d.load(std::memory_order_relaxed); }
+void wide_fill(std::uint32_t depth) { g_fill_depth.store(depth, std::memory_order_relaxed); }
+void wide_gather(std::uint32_t picture, const int (&from)[2], const int (&to)[2]) {   // (before the first picture is drawn)
+    if (g_gather_count < 4) g_gathers[g_gather_count++] = {picture, {from[0], from[1]}, {to[0], to[1]}};
+}
+void set_wide_scene(bool flat, bool page, bool spread, bool painting, int whole, bool map, int band) {
+    g_scene_next.store((flat ? 1u : 0u) | (page ? 2u : 0u) | (spread ? 4u : 0u) | (painting ? 8u : 0u) | (map ? 32u : 0u) | (whole >= 0 ? 16u | static_cast<std::uint32_t>(whole) << 8 | static_cast<std::uint32_t>(band & 15) << 16 : 0u), std::memory_order_relaxed);
+}
+int wide_band(int top, int end, int left, int right, int low) {
+    if (g_bands >= 15 || top < 0 || end <= top) return 0;
+    g_band_of[g_bands] = {top, end, left, right, std::clamp(low, top, end)};
+    return ++g_bands;
+}
+void wide_edge(std::uint32_t rgb, std::uint32_t lines) {
+    for (auto &e : g_edge) if (!e.load(std::memory_order_relaxed)) { e.store((rgb & 0xFFFFFFu) | 1u << 24 | std::min(lines, 127u) << 25, std::memory_order_relaxed); break; }
+}
+bool wide_hud_on() { return g_wide_hud.on; }
+void wide_as_is(std::uint32_t path, std::uint32_t prim, bool textured) { g_as_is.fetch_or(1u << ((path & 1u) << 4 | (prim & 7u) << 1 | (textured ? 1u : 0u))); }
+void wide_corner(int in, int down) { g_corner_in.store(in, std::memory_order_relaxed), g_corner_y.store(down, std::memory_order_relaxed); }
 
 // Inlined into the PACKED run (write_packed_run): as a call of its own it cost the ship about 0.15 ms of the drawing thread a frame.
 [[gnu::always_inline]] static inline void kick(bool draw) {
@@ -984,12 +1373,21 @@ bool screen_2d() { return g_wide_hud.on && g_screen_2d.load(std::memory_order_re
             const bool squeeze = g_wide_hud.on && wide_hud(s, needed, squeezed);
             std::uint64_t saved = 0;
             Context *cut = squeeze ? wide_hud_scissor(s, saved) : nullptr;
+            Context *smooth = squeeze && g_smooth ? &s.ctx[(((s.prmodecont & 1u) ? s.prim : s.prmode) >> 9) & 1u] : nullptr;
+            const std::uint64_t filter = smooth ? smooth->tex1 : 0;
+            if (smooth) smooth->tex1 = (filter & ~0x1C0ull) | 0x60u, ++g_setup_generation;
             const Vertex *v = squeeze ? squeezed : s.queue;
             if (cpu_raster()) raster::draw(s, v, needed);
 #ifdef PS2_GPU
-            if (gpu_on()) gpu::draw(s, v, needed);
+            if (gpu_on()) {
+                if (squeeze) gpu::g_marks = g_hud_marks;
+                gpu::draw(s, v, needed);
+                if (squeeze) gpu::g_marks = 0;
+            }
 #endif
             if (cut) cut->scissor = saved, ++g_setup_generation;
+            if (smooth) smooth->tex1 = filter, ++g_setup_generation;
+            if (squeeze && g_wings) wide_wings(s, needed);
         }
         ++g_primitives;
     }
@@ -1133,6 +1531,7 @@ void write(std::uint32_t reg, std::uint64_t value) {
         g_carried = 0;
 #ifdef PS2_GPU
         if (gpu_on()) {
+            if ((value & 3u) == 0 && g_wide_hud.on) wide_upload(s);
             if ((value & 3u) == 0) gpu::image_begin(s);
             else if ((value & 3u) == 2) gpu::local_copy(s);
             else if ((value & 3u) == 1 && !cpu_raster()) download_source(s);
@@ -1847,8 +2246,9 @@ void vblank(bool start) {
     if (start) {
         g_odd_field = !g_odd_field;
         raise(8);
-        if (queue::active()) queue::post(queue::kVblank, static_cast<std::uint32_t>(frame_count()), 0, nullptr, 0);
+        if (queue::active()) queue::post(queue::kVblank, static_cast<std::uint32_t>(frame_count()), g_scene_next.load(std::memory_order_relaxed), nullptr, 0);
         else {
+            scene_starts(g_scene_next.load(std::memory_order_relaxed));
             trace::frame_start(frame_count());
             wide_frame_end();
 #ifdef PS2_GPU
@@ -1901,7 +2301,8 @@ bool present(const DisplayRegs &r) {
     const std::uint32_t width = ((static_cast<std::uint32_t>(disp >> 32) & 0xFFFu) + 1) / magh, height = display_height(disp, r.smode2);
     if (!width || !height || width > 2048 || height > 2048) return true;
     const gpu::DisplaySource src{(static_cast<std::uint32_t>(fb) & 0x1FFu) * 32, static_cast<std::uint32_t>(fb >> 9) & 0x3Fu, static_cast<std::uint32_t>(fb >> 15) & 0x1Fu,
-                                 static_cast<std::uint32_t>(fb >> 32) & 0x7FFu, static_cast<std::uint32_t>(fb >> 43) & 0x7FFu, width, height, (r.smode2 & 3u) == 3u, display_overlay(r.pmode, r.smode2, r.dispfb[0], r.display[0], r.display[1])};
+                                 static_cast<std::uint32_t>(fb >> 32) & 0x7FFu, static_cast<std::uint32_t>(fb >> 43) & 0x7FFu, width, height, (r.smode2 & 3u) == 3u, display_overlay(r.pmode, r.smode2, r.dispfb[0], r.display[0], r.display[1]),
+                                 shown_flat(static_cast<std::uint32_t>(fb) & 0x1FFu)};
     return gpu::present(src);
 #else
     return false;
@@ -2034,6 +2435,12 @@ void post_present() {
     for (std::uint32_t done = g_presented.load(); g_posted_presents - done > 2; done = g_presented.load()) queue::wait(g_presented, done);
 }
 
+void note_idle(std::uint64_t ns) {   // the drawing thread had nothing to do for that long
+#ifdef PS2_GPU
+    if (gpu_on()) gpu::note_idle(ns);
+#endif
+}
+
 int mid_wait(int timeout_ms) {
 #ifdef PS2_GPU
     if (gpu_on()) return gpu::mid_wait(timeout_ms);
@@ -2079,6 +2486,7 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
         case queue::kReset: render_reset(); break;
         case queue::kSoftReset: soft_reset(); break;
         case queue::kVblank:
+            scene_starts(static_cast<std::uint32_t>(h.arg1));
             trace::frame_start(h.arg0);
             wide_frame_end();
 #ifdef PS2_GPU

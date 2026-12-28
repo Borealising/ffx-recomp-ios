@@ -15,18 +15,20 @@ namespace recomp {
 
 // An instruction the game's patch file (PCSX2 .pnach) switches at run time: the translation holds both versions, and the one
 // that runs depends on a 16-bit game variable (see scripts/pnach.py, "toggle"). `word` is the version used while the
-// variable at `cond_addr` equals `value`; the other version is the instruction in the ELF.
+// variable at `cond_addr` equals `value` (any: while it is not 0); the other version is the instruction in the ELF. An instruction can
+// have several, one for each value: Final Fantasy X's 16:9 is 1, its 16:10 is 2.
 struct Toggle {
     std::uint32_t word{};
     std::uint32_t cond_addr{};
     std::uint16_t value{};
+    bool any{};
 };
 
 struct CodegenOptions {
     std::string output;
     std::uint32_t unit_bits = 14;
     std::set<std::uint32_t> probes;
-    std::map<std::uint32_t, Toggle> toggles;
+    std::map<std::uint32_t, std::vector<Toggle>> toggles;
     // Not 0: the translation becomes a loadable library of the runner (runtime/src/ee_live.cpp) and table.cpp exports its
     // ps2_ee_live_stamp() and ps2_ee_live_init() instead of register_generated_code().
     std::uint64_t live_stamp = 0;

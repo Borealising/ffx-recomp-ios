@@ -12,7 +12,8 @@ package.json (paths relative to the project folder, the one above games/):
    "forbid_names": ["ps2run.exe"],                         # file names that must never be in it (a program built with the game's code)
    "zip": "name-1.0.0-windows-x64.zip",                    # the release zip's name (--zip), next to the output folder
    "keep": ["savefiles", "games/x/states"]}                # the player's files and folders (saves, save states, settings, the compiled
-                                                            # cache, logs) that a new build leaves in place; never checked, counted or zipped
+                                                            # cache, logs) that a new build leaves in place; never checked, counted or zipped.
+                                                            # A file of "files" inside one of them (mods/README.txt) is ours: zipped, and made new
 The output folder is emptied first. Stops with an error when a file is missing or a forbidden file would go in.
 """
 import filecmp, json, os, shutil, sys, zipfile
@@ -30,6 +31,7 @@ def main():
     forbid_names = {n.lower() for n in spec.get("forbid_names", [])}
     keep = [os.path.normpath(k) for k in spec.get("keep", [])]
     held = out + ".keep"   # the player's files wait here while the output is made again
+    ours = set()           # what "files" puts inside a folder of "keep" (paths relative to out)
     def files_in(p):
         return sum(len(n) for _, _, n in os.walk(p)) if os.path.isdir(p) else (1 if os.path.exists(p) else 0)
     def merge(src, dst):   # moves src into dst; what dst already has stays as it is (and src's copy of it too)
@@ -47,6 +49,8 @@ def main():
         # The player's files go back. The held folder is removed only when nothing is left in it: a file that could not go back stays
         # there (2026-12-20: a run that stopped half-way, then the next run's restore skipped a kept folder that was there again,
         # empty, and removed the held copy of the saves with it)
+        for r in ours:     # our own file of an earlier build: the new one takes its place
+            if os.path.isfile(os.path.join(held, r)): os.remove(os.path.join(held, r))
         for k in keep:
             src, dst = os.path.join(held, k), os.path.join(out, k)
             if os.path.exists(src): merge(src, dst)
@@ -70,6 +74,9 @@ def main():
                     restore(); return 1
         shutil.rmtree(out)
     os.makedirs(out, exist_ok=True)
+    def kept(p):
+        r = os.path.relpath(p, out)
+        return any(r == k or r.startswith(k + os.sep) for k in keep)
     for item in spec["files"]:
         sources = item["from"] if isinstance(item["from"], list) else [item["from"]]
         src = next((os.path.join(root, s) for s in sources if os.path.exists(os.path.join(root, s))), None)
@@ -83,18 +90,19 @@ def main():
             shutil.copytree(src, dst, dirs_exist_ok=True)
         else:
             shutil.copy2(src, dst)
+        for p in ([os.path.join(d, n) for d, _, names in os.walk(src) for n in names] if os.path.isdir(src) else [src]):
+            q = os.path.normpath(os.path.join(dst, os.path.relpath(p, src)))
+            if kept(q): ours.add(os.path.relpath(q, out))
     if not restore(): return 1
     for name, body in spec.get("text", {}).items():
         with open(os.path.join(out, name), "w", encoding="utf-8", newline="\n") as f:
             f.write(body if body.endswith("\n") else body + "\n")
     files, total, bad = 0, 0, []
-    def kept(p):
-        r = os.path.relpath(p, out)
-        return any(r == k or r.startswith(k + os.sep) for k in keep)
     def walk():
         for d, dirs, names in os.walk(out):
             dirs[:] = [x for x in dirs if not kept(os.path.join(d, x))]
             yield d, [n for n in names if not kept(os.path.join(d, n))]
+        for r in sorted(ours): yield os.path.join(out, os.path.dirname(r)), [os.path.basename(r)]
     for d, names in walk():
         for n in names:
             p = os.path.join(d, n)

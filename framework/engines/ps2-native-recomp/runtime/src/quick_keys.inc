@@ -624,7 +624,26 @@ void record_for_state(const fs::path &state_file, CardAt card_at) {
 
 // ---- the quick saves ----
 
-// quick_<date>_<time>_f<frame>.state, oldest first. By the time the file was written, not by its name: the clock of the PC goes back
+// Whether a quick save is of the disc in use (serial_from_args, system.cpp). One that does not say is. Each file is read once: the quick menu
+// asks at every picture it draws.
+bool of_this_disc(const fs::path &file, fs::file_time_type written) {
+    const std::string mine = pace::serial_of(g_options.program_path);
+    if (mine.empty()) return true;
+    static std::mutex lock;
+    static std::map<fs::path, std::pair<fs::file_time_type, std::string>> known;
+    std::lock_guard<std::mutex> hold(lock);
+    const auto [it, first] = known.try_emplace(file);
+    if (first || it->second.first != written) {
+        char args[128] = {};
+        std::ifstream in(file, std::ios::binary);
+        in.seekg(static_cast<std::streamoff>(kStateArgs));
+        in.read(args, sizeof args);
+        it->second = {written, serial_from_args(args, static_cast<std::size_t>(in.gcount()))};
+    }
+    return it->second.second.empty() || it->second.second == mine;
+}
+
+// quick_<date>_<time>_f<frame>.state, oldest first, the ones of this disc. By the time the file was written, not by its name: the clock of the PC goes back
 // an hour once a year, and the names of that hour would sort before the ones of the hour before.
 std::vector<fs::path> quick_states() {
     std::vector<std::pair<fs::file_time_type, fs::path>> found;
@@ -633,7 +652,8 @@ std::vector<fs::path> quick_states() {
         const std::string name = os::utf8(it->path().filename());
         if (name.size() <= 12 || name.compare(0, 6, "quick_") != 0 || name.compare(name.size() - 6, 6, ".state") != 0) continue;
         std::error_code time_error;
-        found.emplace_back(fs::last_write_time(it->path(), time_error), it->path());
+        const fs::file_time_type written = fs::last_write_time(it->path(), time_error);
+        if (of_this_disc(it->path(), written)) found.emplace_back(written, it->path());
     }
     std::sort(found.begin(), found.end());
     std::vector<fs::path> paths;
@@ -687,8 +707,12 @@ std::string card_note(const fs::path &state_file) {
     if (g_options.memcard_path.empty()) return {};
     const fs::path copy = with_suffix(state_file, ".ps2");
     std::vector<std::uint8_t> saved, current;
-    if (!read_whole(copy, saved) || !memory_card_image(current, true)) return {};
-    if (saved == current) return {};
+    const bool both = read_whole(copy, saved) && memory_card_image(current, true);
+    if (both && saved == current && !memory_card_shared()) return {};
+    // The state has what the game's card driver remembered of the card. With another card than then (a save made since, above all) the
+    // game would take a slot with a save for an empty one and save over it without a word, so the driver has to read the card again.
+    memory_card_changed();
+    if (!both || saved == current) return {};
     std::fprintf(stderr, "[state] note: the memory card is not the one that was in use when %s was saved.\n", os::utf8(state_file.filename()).c_str());
     std::fprintf(stderr, "[state]       The card was not changed, so saves made since then stay on it. To go back to the card of that\n");
     std::fprintf(stderr, "[state]       moment, close the game and copy %s over %s.\n", os::utf8(copy).c_str(), g_options.memcard_path.c_str());

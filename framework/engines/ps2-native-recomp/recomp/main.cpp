@@ -106,17 +106,28 @@ std::vector<Snr2Module> read_overlays(const std::string &dir) {
     return overlays;
 }
 
-// One switched instruction per line: ADDRESS WORD COND_ADDRESS VALUE, all hex; '#' starts a comment.
-std::map<std::uint32_t, Toggle> read_toggles(const std::string &path) {
+// One switched instruction per line: ADDRESS WORD COND_ADDRESS VALUE, all hex (VALUE *: while it is not 0); '#' starts a comment. An address can
+// have a line for each of several values. "ADDRESS hook" marks a place where the
+// program calls the runtime before the instruction there (as --probes): the runtime mends the game's data at that moment (system.cpp fixes).
+std::map<std::uint32_t, std::vector<Toggle>> read_toggles(const std::string &path, std::set<std::uint32_t> &hooks) {
     std::ifstream in(ps2::os::path(path));
     if (!in) throw std::runtime_error("cannot read " + path);
-    std::map<std::uint32_t, Toggle> toggles;
+    std::map<std::uint32_t, std::vector<Toggle>> toggles;
     for (std::string text; std::getline(in, text);) {
         text = text.substr(0, text.find('#'));
         std::istringstream fields(text);
-        std::uint32_t address, word, cond, value;
-        if (!(fields >> std::hex >> address >> word >> cond >> value)) continue;
-        toggles[address] = {word, cond, static_cast<std::uint16_t>(value)};
+        std::uint32_t address, word, cond, value = 0;
+        std::string when;
+        if (std::string name; std::istringstream(text) >> std::hex >> address >> name && name == "hook") {
+            hooks.insert(address);
+            continue;
+        }
+        if (!(fields >> std::hex >> address >> word >> cond >> when) || (when != "*" && !(std::istringstream(when) >> std::hex >> value))) continue;
+        std::vector<Toggle> &versions = toggles[address];
+        const Toggle t{word, cond, static_cast<std::uint16_t>(value), when == "*"};
+        const auto same = std::find_if(versions.begin(), versions.end(), [&](const Toggle &o) { return o.cond_addr == t.cond_addr && o.value == t.value && o.any == t.any; });
+        if (same != versions.end()) *same = t;   // (the last line for a value counts)
+        else versions.insert(t.any ? versions.end() : std::find_if(versions.begin(), versions.end(), [](const Toggle &o) { return o.any; }), t);   // (the values first)
     }
     return toggles;
 }
@@ -337,7 +348,7 @@ int main(int argc, char **argv) {
             options.output = out;
             if (!probes_path.empty())
                 for (std::uint32_t a : read_entries(probes_path).main) options.probes.insert(a);
-            if (!toggles_path.empty()) options.toggles = read_toggles(toggles_path);
+            if (!toggles_path.empty()) options.toggles = read_toggles(toggles_path, options.probes);
             generate(translations, options);
         }
     } catch (const std::exception &error) {

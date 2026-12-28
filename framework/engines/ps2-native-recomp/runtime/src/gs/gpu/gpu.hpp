@@ -15,6 +15,7 @@ struct DisplaySource {
     std::uint32_t fbp, fbw, psm, dbx, dby, width, height;
     bool halved;
     DisplayOverlay overlay;
+    bool flat = false;   // made for 4:3: a room that is a painting, or a film (gs.cpp g_flat_of): cut to the wide shape at the top and the bottom
 };
 
 struct SurfaceTarget {
@@ -29,6 +30,14 @@ struct SurfaceTarget {
 extern Mode g_current_mode;  // set by init(); read through mode() on every shape, so it is not a call
 inline Mode mode() { return g_current_mode; }
 bool init(Mode m);
+// What the shapes that draw() gets now are (gs.cpp wide_hud; word 1 of a shape, gs.wgsl): kFine, squeezed for the wide screen, so its corners lie between the console's
+// pixels; kOpen, a strip of a picture: it goes on in the next one; kLow, squeezed downwards too; kTen, for a 16:10 picture: to 5/6, not to 3/4; kPage, of a menu's page: to 21/26 (16:10: 35/39).
+// Drawing thread only
+inline constexpr std::uint32_t kFine = 0x800u, kOpen = 0x1000u, kLow = 0x2000u, kTen = 0x4000u, kPage = 0x8000u;
+// How much wider, and higher, a shape with these marks was before
+constexpr float wide_by(std::uint32_t marks) { return !(marks & kFine) ? 1.0f : marks & kPage ? (marks & kTen ? 39.0f / 35.0f : 26.0f / 21.0f) : marks & kTen ? 6.0f / 5.0f : 4.0f / 3.0f; }
+constexpr float high_by(std::uint32_t marks) { return !(marks & kLow) ? 1.0f : marks & kTen ? 39.0f / 35.0f : 26.0f / 21.0f; }   // (gs.cpp lowered)
+extern std::uint32_t g_marks;
 void draw(const State &s, const Vertex *v, int count);
 void image_begin(const State &s);
 void image_data(const std::uint8_t *data, std::size_t bytes);
@@ -42,6 +51,7 @@ void mid_mark(std::uint32_t reg, std::uint64_t value);
 void mid_rate(int hz);     // 60 FPS on (60) or off (0) while the game runs: from the next picture
 void mid_tick();            // PS2_MID=<pictures a second> (prototype): shows a picture when the screen is due one
 int mid_wait(int timeout_ms);
+void note_idle(std::uint64_t ns);   // the drawing thread waited that long for something to draw
 void texflush();
 void wait_idle();
 void download(std::uint8_t *memory, std::uint32_t offset = 0, std::uint32_t bytes = kMemorySize);

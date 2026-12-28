@@ -1,5 +1,6 @@
 #include "quickmenu.hpp"
 #include "keymap.hpp"   // keymap::tr: the menu in the language the launcher passes (PS2_LANG)
+#include "ps2/os.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -188,6 +189,8 @@ struct Canvas {
 
 // ---- text ----------------------------------------------------------------------------------------------------------------------------
 // The menu's text in Segoe UI (Windows' own interface font, drawn by GDI with grey-scale smoothing), else in the built-in pixel font.
+// Japanese (27/12) is in letters that come with the game (PS2_FONT_JA: their folder; ja-regular.ttf and ja-bold.ttf, a part of M PLUS 1p with the characters the
+// texts use): Segoe UI has none, and what Windows puts in their place depends on the PC (Proton has nothing to put). Without the files: Windows' own Yu Gothic UI.
 // px is the height of the letters' em in window pixels.
 class Text {
 public:
@@ -284,22 +287,25 @@ private:
     }
 #ifdef _WIN32
     HDC dc_ = nullptr;
-    bool tried_ = false, ok_ = false;
+    bool tried_ = false, ok_ = false, ja_ok_ = false;
     std::map<int, HFONT> fonts_;
     bool ready() {
         if (!tried_) {
             tried_ = true;
             dc_ = CreateCompatibleDC(nullptr);
             ok_ = dc_ != nullptr;
+            if (const std::string at = ps2::os::env("PS2_FONT_JA"); !at.empty())
+                ja_ok_ = AddFontResourceExW((wide(at) + L"\\ja-regular.ttf").c_str(), FR_PRIVATE, nullptr) > 0 && AddFontResourceExW((wide(at) + L"\\ja-bold.ttf").c_str(), FR_PRIVATE, nullptr) > 0;
         }
         return ok_;
     }
     HFONT font(int px, bool bold) {
-        const int key = px * 2 + (bold ? 1 : 0);
+        const bool ja = keymap::language() == 6;
+        const int key = px * 4 + (ja ? 2 : 0) + (bold ? 1 : 0);
         auto at = fonts_.find(key);
         if (at != fonts_.end()) return at->second;
         HFONT f = CreateFontW(-px, 0, 0, 0, bold ? FW_SEMIBOLD : FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
-                              ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+                              ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, !ja ? L"Segoe UI" : ja_ok_ ? L"Recomp Sans JP" : L"Yu Gothic UI");
         fonts_[key] = f;
         return f;
     }
@@ -331,13 +337,18 @@ const std::vector<Entry> &entries_of(int page) {   // 0 main, 1 picture, 2 contr
         {Command::resume, "F1", "GAME", "JOGO"}, {Command::save, "F5", "", ""}, {Command::load, "F8", "", ""}, {Command::speed, "F6", "", ""},
         {Command::volume, "", "SETTINGS", "DEFINI\xC3\x87\xC3\x95" "ES"}, {Command::game_options, "", "", ""}, {Command::picture_page, "", "", ""}, {Command::display_page, "", "", ""},
         {Command::controls_page, "", "", ""}, {Command::defaults, "", "", ""}, {Command::restart, "", "", ""}, {Command::quit, "", "", ""}};
-    static const std::vector<Entry> kPicture = {
+    static const std::vector<Entry> kPicture = [] { std::vector<Entry> list = {
         {Command::preset, "", "", ""}, {Command::scale, "", "", ""}, {Command::look, "F2", "", ""}, {Command::aa, "", "", ""}, {Command::sharp_2d, "", "", ""}, {Command::detail, "", "", ""},
-        {Command::distant, "", "", ""}, {Command::hd_scenery, "", "HD", "HD"}, {Command::hd_world, "", "", ""}, {Command::film_hd, "", "", ""}, {Command::back_page, "", "", ""}};   // (in the launcher's order: its Picture tab, then its HD tab)
+        {Command::distant, "", "", ""}, {Command::hd_scenery, "", "HD", "HD"}, {Command::hd_world, "", "", ""}, {Command::film_hd, "", "", ""}, {Command::hd_letters, "", "", ""}, {Command::mods, "", "", ""}, {Command::back_page, "", "", ""}};   // (in the launcher's order: its Picture tab, then its HD tab)
+        if (ps2::os::env("PS2_MODS").empty()) list.erase(std::remove_if(list.begin(), list.end(), [](const Entry &e) { return e.cmd == Command::mods; }), list.end());
+        if (ps2::os::env("PS2_HD_LETTERS_FILE").empty()) list.erase(std::remove_if(list.begin(), list.end(), [](const Entry &e) { return e.cmd == Command::hd_letters; }), list.end());
+        return list; }();
     static const std::vector<Entry> kDisplay = {
-        {Command::fps60, "", "", ""}, {Command::fullscreen, "F11", "", ""}, {Command::shape, "F3", "", ""}, {Command::fps, "\xC2\xAB", "", ""}, {Command::vram, "", "", ""}, {Command::back_page, "", "", ""}};
-    static const std::vector<Entry> kControls = {
+        {Command::fps60, "", "", ""}, {Command::fullscreen, "F11", "", ""}, {Command::shape, "F3", "", ""}, {Command::vsync, "", "", ""}, {Command::fps, "\xC2\xAB", "", ""}, {Command::vram, "", "", ""}, {Command::back_page, "", "", ""}};
+    static const std::vector<Entry> kControls = [] { std::vector<Entry> list = {
         {Command::icons, "", "", ""}, {Command::nintendo, "", "", ""}, {Command::keys, "", "", ""}, {Command::change_keys, "", "", ""}, {Command::back_page, "", "", ""}};
+        if (ps2::os::env("PS2_CONFIRM") == "circle") list.erase(std::remove_if(list.begin(), list.end(), [](const Entry &e) { return e.cmd == Command::nintendo; }), list.end());   // (window.cpp circle_confirms)
+        return list; }();
     return page == 1 ? kPicture : page == 2 ? kControls : page == 3 ? kDisplay : kMain;
 }
 constexpr int kVisibleRows = 11;  // lines of the keys page shown at once; the page scrolls
@@ -361,12 +372,15 @@ std::string label_of(Command c) {
     case Command::hd_scenery: return tr("HD scenery", "Cen\xC3\xA1rios em HD");
     case Command::hd_world: return tr("HD 3D world", "Mundo 3D em HD");
     case Command::film_hd: return tr("HD films", "Filmes em HD");
+    case Command::hd_letters: return tr("HD letters", "Letras em HD");
+    case Command::mods: return keymap::language() == 6 ? "MOD" : keymap::language() == 5 ? "Mod" : "Mods";   // (as in the launcher)
     case Command::fps60: return "60 FPS";
     case Command::display_page: return tr("Display", "Ecr\xC3\xA3");
     case Command::distant: return tr("Distant textures", "Texturas ao longe");
     case Command::fullscreen: return tr("Full screen", "Ecr\xC3\xA3 inteiro");
     case Command::fps: return tr("Show FPS", "Mostrar FPS");
     case Command::vram: return tr("Show VRAM", "Mostrar VRAM");
+    case Command::vsync: return "V-Sync";
     case Command::speed: return tr("Game speed", "Velocidade do jogo");
     case Command::nintendo: return tr("Nintendo layout (A confirms)", "Disposi\xC3\xA7\xC3\xA3o Nintendo (A confirma)");
     case Command::icons: return tr("Button icons", "\xC3\x8D" "cones dos bot\xC3\xB5" "es");
@@ -397,9 +411,11 @@ std::string value_of(Command c, const Values &v) {
         const char *now = v.icons_now == 4 ? keymap::tr("Keyboard", "Teclado") : v.icons_now >= 2 ? "Nintendo" : v.icons_now ? "Xbox" : "PlayStation";
         return v.icons_choice < 0 ? std::string("Auto") + kDot + now : std::string(now);
     }
-    case Command::scale:
-        if (v.scale_auto) return "Auto (" + std::to_string(v.scale_now) + "x)";
-        return v.scale_next == 1 ? "1x (480p)" : v.scale_next == 2 ? "2x (720p)" : v.scale_next == 3 ? "3x (1080p)" : "4x (1440p / 4K)";
+    case Command::scale: {
+        const std::string wait = v.scale_ahead ? std::string(kDot) + keymap::tr("getting ready", "a preparar") : "";
+        if (v.scale_auto) return "Auto (" + std::to_string(v.scale_now) + "x)" + wait;
+        return (v.scale_next == 1 ? "1x (416p)" : v.scale_next == 2 ? "2x (832p)" : v.scale_next == 3 ? "3x (1248p)" : "4x (1664p)") + wait;
+    }
     case Command::sharp_2d: {
         static const char *const kNames[] = {"Soft", "Sharp", "Sharpest"};
         static const char *const kNomes[] = {"Suave", "N\xC3\xADtido", "Muito n\xC3\xADtido"};
@@ -421,6 +437,12 @@ std::string value_of(Command c, const Values &v) {
         const auto name = [](bool on) { return std::string(on ? keymap::tr("On", "Ligados") : keymap::tr("Off", "Desligados")); };
         if (v.film_locked) return name(v.film_now) + " (PS2_FILM_HD)";
         return name(v.film_next) + (v.film_next != v.film_now ? std::string(kDot) + keymap::tr("next start", "pr\xC3\xB3ximo arranque") : "");
+    }
+    case Command::mods: return v.mods ? keymap::tr("On", "Ligados") : keymap::tr("Off", "Desligados");
+    case Command::hd_letters: {
+        const auto name = [](int k) { return std::string(k == 2 ? keymap::tr("HD, slim (1.0.13)", "HD finas (1.0.13)") : k ? "HD" : "PS2"); };
+        if (v.letters_locked) return name(v.letters_now) + " (PS2_HD_LETTERS)";
+        return name(v.letters_next) + (v.letters_next != v.letters_now ? std::string(kDot) + keymap::tr("next start", "pr\xC3\xB3ximo arranque") : "");
     }
     case Command::distant: {
         const auto name = [](bool smooth) { return std::string(smooth ? keymap::tr("Smooth", "Suaves") : keymap::tr("Normal", "Normais")); };
@@ -457,6 +479,8 @@ void frame(Canvas &c, const Scale &u, int w, int h) {
 // face button of the layout in use (top, right, bottom, left: Y B A X on an Xbox pad, triangle circle cross square on a PlayStation one),
 // drawn as the button itself; the others are written out ("L3 + R3", "LB / RB").
 int g_hint_layout = 1;   // (as ps2::button_icons)
+const char *pad_choose() { static const bool circle = ps2::os::env("PS2_CONFIRM") == "circle"; return circle ? "@1" : "@2"; }   // the button that chooses, the one that goes back (window.cpp menu_button)
+const char *pad_back() { return pad_choose()[1] == '1' ? "@2" : "@1"; }
 float pad_glyph_distance(int layout, int which, float px, float py, float d);
 std::uint32_t pad_glyph_colour(int layout, int which);
 int face_width(const Scale &u) { return u(22); }
@@ -490,11 +514,11 @@ int chip(Canvas &c, const Scale &u, int right, int mid_y, const std::string &key
 }
 
 // an on / off switch, its right end at x
-int toggle(Canvas &c, const Scale &u, int right, int mid_y, bool on) {
+int toggle(Canvas &c, const Scale &u, int right, int mid_y, bool on, bool waits = false) {   // waits: dimmed (OptionRow)
     const int w = u(42), h = u(24), x = right - w, y = mid_y - h / 2;
-    c.round_rect(static_cast<float>(x), static_cast<float>(y), static_cast<float>(w), static_cast<float>(h), h * 0.5f, on ? kAccent : kSwitchOff);
+    c.round_rect(static_cast<float>(x), static_cast<float>(y), static_cast<float>(w), static_cast<float>(h), h * 0.5f, waits ? on ? rgba(242, 193, 78, 90) : rgba(78, 84, 100, 110) : on ? kAccent : kSwitchOff);
     const float d = h - 2.0f * u(3);
-    c.round_rect(on ? x + w - u(3) - d : static_cast<float>(x + u(3)), static_cast<float>(y + u(3)), d, d, d * 0.5f, kKnob);
+    c.round_rect(on ? x + w - u(3) - d : static_cast<float>(x + u(3)), static_cast<float>(y + u(3)), d, d, d * 0.5f, waits ? kDim : kKnob);
     return x;
 }
 
@@ -507,6 +531,7 @@ float segment_distance(float px, float py, float ax, float ay, float bx, float b
     return std::sqrt(dx * dx + dy * dy);
 }
 std::uint32_t flag_colour(int lang, float fx, float fy, float w, float h) {
+    if (lang == 6) return (fx - w * 0.5f) * (fx - w * 0.5f) + (fy - h * 0.5f) * (fy - h * 0.5f) < h * h * 0.09f ? rgba(188, 0, 45, 255) : rgba(255, 255, 255, 255);   // Japan (27/12)
     if (lang == 2) return fx < w / 3 ? rgba(0, 85, 164, 255) : fx < 2 * w / 3 ? rgba(255, 255, 255, 255) : rgba(239, 65, 53, 255);   // France
     if (lang == 3) return fy < h / 4 || fy >= 3 * h / 4 ? rgba(170, 21, 27, 255) : rgba(241, 191, 0, 255);                        // Spain
     if (lang == 4) return fy < h / 3 ? rgba(0, 0, 0, 255) : fy < 2 * h / 3 ? rgba(221, 0, 0, 255) : rgba(255, 206, 0, 255);       // Germany
@@ -743,7 +768,7 @@ Command Menu::side() const {
     if (page_ == Page::options) return selected_ < option_rows_ ? Command::option_toggle : Command::none;
     if (page_ == Page::keys) return Command::none;
     const Command c = entries_of(page_ == Page::picture ? 1 : page_ == Page::controls ? 2 : page_ == Page::display ? 3 : 0)[static_cast<std::size_t>(selected_)].cmd;
-    return c == Command::preset || c == Command::hd_scenery || c == Command::hd_world || c == Command::film_hd || c == Command::fps60 || c == Command::nintendo || c == Command::load || c == Command::speed || c == Command::volume || c == Command::look || c == Command::aa || c == Command::shape || c == Command::scale || c == Command::sharp_2d || c == Command::detail || c == Command::distant || c == Command::fullscreen || c == Command::fps || c == Command::vram || c == Command::icons ? c
+    return c == Command::preset || c == Command::hd_scenery || c == Command::hd_world || c == Command::film_hd || c == Command::hd_letters || c == Command::mods || c == Command::fps60 || c == Command::nintendo || c == Command::load || c == Command::speed || c == Command::volume || c == Command::look || c == Command::aa || c == Command::shape || c == Command::scale || c == Command::sharp_2d || c == Command::detail || c == Command::distant || c == Command::fullscreen || c == Command::fps || c == Command::vram || c == Command::vsync || c == Command::icons ? c
                                                                                                                                               : Command::none;
 }
 
@@ -880,7 +905,7 @@ void Menu::draw_keys(int window_width, int window_height, const Values &values, 
             y += t.line_height(u(14)) + u(8);
         }
         g_hint_layout = values.icons_pad;
-        hints(c, u, margin + pad, y, {{values.pad ? "@2" : "Enter", keymap::tr("Change a key", "Mudar uma tecla")}, {values.pad ? "@1" : "Esc", keymap::tr("Back", "Voltar")}});
+        hints(c, u, margin + pad, y, {{values.pad ? pad_choose() : "Enter", keymap::tr("Change a key", "Mudar uma tecla")}, {values.pad ? pad_back() : "Esc", keymap::tr("Back", "Voltar")}});
         y += u(30);
         if (c) t.draw(*c, margin + pad, y, keymap::tr("F1, F2, F3, F5, F8, F9 and F11 belong to the program and cannot be used", "F1, F2, F3, F5, F8, F9 e F11 pertencem ao programa e n\xC3\xA3o podem ser usadas"), u(13), false, kCaption);
         y += t.line_height(u(13)) + pad + margin;
@@ -917,7 +942,7 @@ void Menu::draw_options(int window_width, int window_height, const Values &value
         divider(c, u, margin + pad, inner_w - 2 * pad, y);
         y += u(10);
         hits_.clear();
-        const auto line = [&](int index, const std::string &label, int on, bool casual) {   // on: -1 no switch
+        const auto line = [&](int index, const std::string &label, int on, bool casual, const std::string &button = std::string(), bool waits = false) {   // on: -1 no switch
             const bool lit = index == selected_;
             if (c) {
                 if (lit) {
@@ -929,9 +954,11 @@ void Menu::draw_options(int window_width, int window_height, const Values &value
                 // the warning next to an option that makes the achievements casual (the user's request, 19/12)
                 const std::string warn = casual ? keymap::tr("Achievements: casual", "Conquistas: casuais") : std::string();
                 const int warn_px = u(13), warn_w = warn.empty() ? 0 : t.width(warn, warn_px, true) + u(16);
-                const std::string l = fit_width(label, label_px, lit, right - u(60) - warn_w - (x0 + u(18)));
-                t.draw(*c, x0 + u(18), mid - t.line_height(label_px) / 2, l, label_px, lit, lit ? kTextLit : kText);
-                if (on >= 0) toggle(*c, u, right, mid, on == 1);
+                const int button_w = button.empty() ? 0 : t.width(button, u(13), true) + u(16) + u(12);
+                const std::string l = fit_width(label, label_px, lit, right - u(60) - warn_w - button_w - (x0 + u(18)));
+                t.draw(*c, x0 + u(18), mid - t.line_height(label_px) / 2, l, label_px, lit, waits ? kDim : lit ? kTextLit : kText);
+                if (button_w) chip(*c, u, x0 + u(18) + t.width(l, label_px, lit) + button_w, mid, button);
+                if (on >= 0) toggle(*c, u, right, mid, on == 1, waits);
                 if (!warn.empty()) t.draw(*c, right - u(42) - u(14) - warn_w + u(16), mid - t.line_height(warn_px) / 2, warn, warn_px, true, kWarn);
             }
             hits_.push_back({out.y + y, out.y + y + row_h, index});
@@ -941,7 +968,7 @@ void Menu::draw_options(int window_width, int window_height, const Values &value
             t.draw(*c, x0 + u(18), y + u(8), keymap::tr("This game has no options of its own.", "Este jogo n\xC3\xA3o tem op\xC3\xA7\xC3\xB5" "es pr\xC3\xB3prias."), u(15), false, kDim);
         }
         if (n == 0) y += row_h;
-        for (int i = 0; i < n; ++i) line(i, values.option_rows[i].label, values.option_rows[i].on ? 1 : 0, values.option_rows[i].casual);
+        for (int i = 0; i < n; ++i) line(i, values.option_rows[i].label, values.option_rows[i].on ? 1 : 0, values.option_rows[i].casual, values.option_rows[i].button, values.option_rows[i].waits);
         y += u(8);
         divider(c, u, margin + pad, inner_w - 2 * pad, y);
         y += u(8);
@@ -956,7 +983,7 @@ void Menu::draw_options(int window_width, int window_height, const Values &value
             y += t.line_height(u(14)) + u(8);
         }
         g_hint_layout = values.icons_pad;
-        hints(c, u, margin + pad, y, {{values.pad ? "@2" : "Enter", keymap::tr("Switch", "Ligar / desligar")}, {values.pad ? "@1" : "Esc", keymap::tr("Back", "Voltar")}});
+        hints(c, u, margin + pad, y, {{values.pad ? pad_choose() : "Enter", keymap::tr("Switch", "Ligar / desligar")}, {values.pad ? pad_back() : "Esc", keymap::tr("Back", "Voltar")}});
         y += u(26) + pad + margin;
         return y;
     };
@@ -1016,8 +1043,8 @@ void Menu::draw(int window_width, int window_height, const Values &values, Pictu
     const std::vector<std::pair<std::string, std::string>> keys_footer = {{"Enter", keymap::tr("Select", "Escolher")}, {"\xE2\x86\x90 \xE2\x86\x92", keymap::tr("Change", "Mudar")},
                                                                           {"Esc", keymap::tr("Back", "Voltar")}, {"F1", keymap::tr("Resume", "Continuar")},
                                                                           {"Tab", keymap::tr("Language (L1 / R1)", "Idioma (L1 / R1)")}};
-    const std::vector<std::pair<std::string, std::string>> pad_footer = {{"@2", keymap::tr("Select", "Escolher")}, {"\xE2\x86\x90 \xE2\x86\x92", keymap::tr("Change", "Mudar")},
-                                                                         {"@1", keymap::tr("Back", "Voltar")}, {"L3 + R3", keymap::tr("Resume", "Continuar")},
+    const std::vector<std::pair<std::string, std::string>> pad_footer = {{pad_choose(), keymap::tr("Select", "Escolher")}, {"\xE2\x86\x90 \xE2\x86\x92", keymap::tr("Change", "Mudar")},
+                                                                         {pad_back(), keymap::tr("Back", "Voltar")}, {"L3 + R3", keymap::tr("Resume", "Continuar")},
                                                                          {g_hint_layout >= 2 ? "L / R" : g_hint_layout ? "LB / RB" : "L1 / R1", keymap::tr("Language", "Idioma")}};
     const auto &footer = values.pad ? pad_footer : keys_footer;
     // (both footers count, so the panel keeps its width when the hints change from the keys to the buttons)
@@ -1026,7 +1053,7 @@ void Menu::draw(int window_width, int window_height, const Values &values, Pictu
     const int x0 = margin + pad - u(10), row_w = inner_w - 2 * (pad - u(10));
     const auto layout = [&](Canvas *c) {
         int y = margin + pad;
-        // the flags at the right of the title (English, Portuguese, French, Spanish, German, Italian), the PAUSED pill before them
+        // the flags at the right of the title (English, Portuguese, French, Spanish, German, Italian, Japanese), the PAUSED pill before them
         const int fw = u(26), fh = u(17), fgap = u(8), title_mid = y + t.line_height(u(24)) / 2;
         const int fx_en = out.width - margin - pad - keymap::kLanguageCount * fw - (keymap::kLanguageCount - 1) * fgap;
         if (page == 0) {   // the flags only on the main page
@@ -1081,8 +1108,8 @@ void Menu::draw(int window_width, int window_height, const Values &values, Pictu
                 }
                 if (!key.empty()) chip(*c, u, x0 + row_w - u(14), mid, key);
                 int right = x0 + row_w - u(14) - u(46) - u(14);
-                if (cmd == Command::fullscreen || cmd == Command::fps60 || cmd == Command::fps || cmd == Command::vram || cmd == Command::detail || cmd == Command::nintendo) {
-                    toggle(*c, u, right, mid, cmd == Command::fps60 ? values.fps60 : cmd == Command::fps ? values.show_fps : cmd == Command::vram ? values.show_vram : cmd == Command::detail ? values.detail : cmd == Command::nintendo ? values.nintendo : values.fullscreen);
+                if (cmd == Command::fullscreen || cmd == Command::fps60 || cmd == Command::fps || cmd == Command::vram || cmd == Command::vsync || cmd == Command::detail || cmd == Command::nintendo) {
+                    toggle(*c, u, right, mid, cmd == Command::fps60 ? values.fps60 : cmd == Command::fps ? values.show_fps : cmd == Command::vram ? values.show_vram : cmd == Command::vsync ? values.vsync : cmd == Command::detail ? values.detail : cmd == Command::nintendo ? values.nintendo : values.fullscreen);
                 } else if (cmd == Command::game_options || cmd == Command::picture_page || cmd == Command::controls_page || cmd == Command::display_page) {
                     const int rw = t.width(kRight, value_px, true);   // opens a page
                     t.draw(*c, right - rw, mid - t.line_height(value_px) / 2, kRight, value_px, true, lit ? kAccent : kDim);

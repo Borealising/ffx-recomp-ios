@@ -331,9 +331,11 @@ fn temporal(uv: vec2<f32>, c: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs(in: VertexOut) -> @location(0) vec4<f32> {
     base_now = blit.current;
-    // option bit 24 (gpu.cpp kCropFilm): a 4:3 film shown in a 16:9 picture as the HD Remaster shows it, the middle 3/4 of its lines
+    // option bit 24 (gpu.cpp kCropFilm): a 4:3 film shown in a 16:9 picture as the HD Remaster shows it, the middle 21/26 of its lines (336 of 416); in a 16:10 one (bit 26) 35/39
     var uv = in.uv;
-    if ((blit.options & 0x1000000u) != 0u) { uv.y = 0.125 + uv.y * 0.75; }
+    if ((blit.options & 0x1000000u) != 0u) {
+        if ((blit.options & 0x4000000u) != 0u) { uv.y = 2.0 / 39.0 + uv.y * (35.0 / 39.0); } else { uv.y = 2.5 / 26.0 + uv.y * (21.0 / 26.0); }
+    }
     var c = look_at(uv);
     if ((blit.options & 8u) != 0u && (blit.blend & 3u) == 2u) { c = temporal(uv, c); }
     return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);

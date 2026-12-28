@@ -49,6 +49,30 @@ extern int g_draw_path;
 // A screen drawn only by the EE for a few frames (no shape from VU1: Final Fantasy X's menus, sphere grid and world map) while the
 // HUD is squeezed for a widescreen patch: shown whole in 4:3 with bars instead (gpu.cpp picture_aspect), nothing squeezed.
 bool screen_2d();
+// 16:9 in a room that is a painting (system.cpp WideRules): the picture is the console's, cut to 16:9 at the top and the bottom when it is shown
+// (gpu.cpp crop_film), so the HUD is squeezed both ways to stay whole in what is left. In a menu everything the EE draws is the page, squeezed whole (spread:
+// one that goes on beyond the 4:3 picture). It comes and goes over a copy of the room's last picture (painting: that one was cut).
+// whole: a room that is one picture to be seen whole, in the middle, with its edges going on to the sides (percent of their light there; -1: not one).
+// Set by the game's thread; they take effect with the pictures drawn from the next vblank on.
+// map: the room is a menu over a map in 3D (the airship's destinations): its windows are the scene's own 2D pictures, and belong to the left side
+// band: what wide_band gave for the one picture of this room (0: none)
+void set_wide_scene(bool flat, bool page, bool spread, bool painting, int whole, bool map = false, int band = 0);
+// A band of such a picture goes from side to side of the wide screen, drawn that much wider. In the picture's own points: its first line and the one after its last, and what
+// stands into it from above and stays as it is: the first column, the one after the last, and the line it ends before
+int wide_band(int top, int end, int left, int right, int low);
+// The pages of a menu that are one picture which is to fill the wide screen (Final Fantasy X's Monster Arena): known by the depth their picture is drawn at. The picture goes from
+// side to side, its sides as they are and its middle wider, and what lies on it goes with its own half
+void wide_fill(std::uint32_t depth);
+// One of those (by where its picture is in the console's video memory: TEX0's TBP0) whose things belong together, from side to side (Final Fantasy X's help): they stay in the middle as on any other page,
+// and the picture is drawn out in two bands of its columns, where there is nothing to see: from[0] to to[0], and from[1] to to[1] (none: as the others' pictures)
+void wide_gather(std::uint32_t picture, const int (&from)[2], const int (&to)[2]);
+bool wide_hud_on();      // the game says which of its shapes are HUD (PS2_WIDE_HUD_TBP): what was made for 4:3 is known for each picture (gpu.hpp DisplaySource, flat)
+// 2D that is not HUD, though it looks like it: by the path, the primitive, and textured or not (a mark the game puts over a figure)
+void wide_as_is(std::uint32_t path, std::uint32_t prim, bool textured);
+// Plain shapes of a menu's page in this colour (0xRRGGBB), at least this many lines high, go on to the side of the wide screen they touch
+void wide_edge(std::uint32_t rgb, std::uint32_t lines);
+// The small map goes to its corner of the wide screen, this many points further in, and further down (up), than on the console
+void wide_corner(int in, int down);
 extern std::uint32_t g_setup_generation;
 std::uint8_t *memory();
 

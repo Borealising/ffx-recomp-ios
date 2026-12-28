@@ -43,6 +43,7 @@ struct Options {
     bool trace_threads = false;
     bool pal = true;
     bool widescreen = false;
+    bool wide_10 = false;    // with widescreen: the wide picture is 16:10 (the Steam Deck's screen, and many laptops'), not 16:9
     bool wide_bars = false;  // with widescreen: films and 2D-only screens in 4:3 with bars (F3 "16:9 (bars on films and 2D)"); else as the HD Remaster
     bool stretch = false;  // the picture fills the whole window, whatever its shape (F3, keys.ini 'shape = stretch'); wins over widescreen
     unsigned language = 0;  // --language: the console's language the game reads (1 English ... 7 Portuguese); 0 leaves PS2_LANGUAGE in charge
@@ -185,6 +186,8 @@ void flush_memory_card(bool hurry = false);
 // A copy of the memory card as the game sees it now (the file may be up to 50 frames behind). false when no card is in use. With
 // wait false the card is given up after a moment if a card command holds it.
 bool memory_card_image(std::vector<std::uint8_t> &out, bool wait);
+bool memory_card_shared();  // the game sees saves of its other discs on the card (save_names.hpp)
+void memory_card_changed();  // the game's card driver reads the card anew (a state was loaded, and the card is not the one of then)
 // For a crash handler (runtime/src/iop/sio2.cpp): the newest card goes to "<card>.crash.ps2" beside the card file, never over it.
 // Returns 0 when the card had not changed since it was last written, 1 when the copy was written (`where`, if not null, names it),
 // 2 when the card was busy, 3 when the copy could not be written. It prints nothing.
@@ -216,6 +219,22 @@ void quick_load_pick(int back);
 bool quick_state_thumb(int back, std::vector<std::uint32_t> &rgba, int &width, int &height);
 
 // --- Game options switched while the game runs (the quick menu's Game options page, framework.md 4.2) ---
+// Mending the game's own data as it loads it (system.cpp, PS2_FIXES_FILE): called where toggles.txt has a "hook" line; false when no fix is for that place.
+namespace fixes {
+bool at(Cpu &c, std::uint32_t pc);
+}
+// The spoken lines of another edition's disc (voices.cpp, PS2_VOICES_FILE and PS2_VOICES_DISC). at(): called where toggles.txt has a "hook" line; offered(): there is another disc to take them
+// from; set(): its lines or this disc's, from the next one on.
+namespace voices {
+bool at(Cpu &c, std::uint32_t pc);
+bool offered();
+bool on();
+void set(bool on);
+// The scenes that disc does not have at all (the rules' "bonus" lines): with the voices of this one, or without a voice as any other line that is missing there
+bool bonus();
+void set_bonus(bool on);
+}
+
 // Host flag n (1..3): a game option switched in the translation (eerecomp --toggles); flag 1 starts from PS2_HOST_FLAG1.
 void set_host_flag(int n, bool on);
 bool host_flag(int n);

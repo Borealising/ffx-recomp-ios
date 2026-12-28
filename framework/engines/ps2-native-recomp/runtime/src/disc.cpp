@@ -2,16 +2,171 @@
 #include "ps2/disc_bundle.hpp"
 #include "ps2/hitch.hpp"
 #include "ps2/os.hpp"
+#include "ps2/system.hpp"
 #include "disc_folder.hpp"
 #include "load_stats.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <list>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <new>
 #include <set>
 #include <string_view>
+#include <thread>
+#ifdef __linux__
+#include <pthread.h>
+#endif
+
+#ifndef __EMSCRIPTEN__
+#ifdef _WIN32
+extern "C" __declspec(dllimport) void *__stdcall GetModuleHandleW(const wchar_t *name);
+extern "C" __declspec(dllimport) void *__stdcall GetCurrentThread();
+extern "C" __declspec(dllimport) void *__stdcall GetProcAddress(void *module, const char *name);
+#endif
+#endif
+namespace ps2::disc {
+namespace {
+
+// (tests) PS2_DISC_SLOW=<ms>: each read of the image takes that much longer, as from a slow or a sleeping disk
+void slow() {
+    static const int ms = std::atoi(os::env("PS2_DISC_SLOW").c_str());
+    if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+}
+std::size_t read_file(std::FILE *file, std::uint64_t offset, void *out, std::size_t bytes) {
+    slow();
+    // A failed seek reads nothing (read() then says "short read") instead of the sectors at the old position.
+#if defined(_WIN32)
+    if (_fseeki64(file, static_cast<long long>(offset), SEEK_SET) != 0) return 0;
+#else
+    if (fseeko(file, static_cast<off_t>(offset), SEEK_SET) != 0) return 0;
+#endif
+    return std::fread(out, 1, bytes, file);
+}
+
+// The image read ahead, by a thread of its own. The game asks for a piece of the disc and gets it when the console's drive would have had it (cdvd.cpp, cdvdfsv.cpp: 0.4 ms, and 0.2 to 0.25 ms a sector:
+// a tenth of a second for the next pictures of a film, more for a room). The image was only read then, on the game's thread, and on a slow processor or a slow disk the game stood still for it, picture and
+// sound: up to 140 ms at a time (2026-12-27). Now the piece goes to this thread as it is asked for (ready), and is in memory when it is due (read): the game waits only for a disk that is slower than the
+// drive was. What the game gets and when is as before, to the cycle. PS2_DISC_AHEAD=0: as before.
+namespace ahead {
+constexpr std::uint32_t kLargest = 12288, kRoom = 16384;   // sectors: one piece, and all of them (24 and 32 MB)
+constexpr std::size_t kPieces = 24;
+struct Piece {
+    std::uint32_t sector = 0, count = 0;
+    enum { waiting, reading, there } state = waiting;
+    std::size_t got = 0;
+    std::unique_ptr<std::uint8_t[]> data;   // (as it comes, without a first pass that fills it with zeroes)
+    std::size_t room = 0;
+};
+struct State {
+    std::mutex lock;
+    std::condition_variable asked, done;
+    std::list<Piece> pieces;   // the oldest first
+    std::unique_ptr<std::uint8_t[]> spare;   // the memory of the piece that went last, for the next one
+    std::size_t spare_room = 0;
+    std::FILE *file = nullptr;               // this thread's own
+    std::uint64_t served = 0, waited = 0, sectors = 0, on_the_spot = 0;
+    double longest_ms = 0, waited_ms = 0;
+};
+State *g_state = nullptr;   // never destroyed: its thread may be reading as the program ends
+
+void loop() {
+#if defined(_WIN32)   // the name shows in profilers (SetThreadDescription, Windows 10 1607 on, looked up so older systems still start)
+    using SetDescription = long(__stdcall *)(void *, const wchar_t *);
+    if (void *kernel = GetModuleHandleW(L"kernel32.dll"))
+        if (const auto set = reinterpret_cast<SetDescription>(GetProcAddress(kernel, "SetThreadDescription"))) set(GetCurrentThread(), L"ps2 disc");
+#elif defined(__linux__)
+    pthread_setname_np(pthread_self(), "ps2 disc");
+#endif
+    State &g = *g_state;
+    std::unique_lock<std::mutex> lock(g.lock);
+    for (;;) {
+        const auto next = std::find_if(g.pieces.begin(), g.pieces.end(), [](const Piece &p) { return p.state == Piece::waiting; });
+        if (next == g.pieces.end()) { g.asked.wait(lock); continue; }
+        next->state = Piece::reading;
+        const std::size_t bytes = static_cast<std::size_t>(next->count) * kSector;
+        if (g.spare_room >= bytes && g.spare_room <= bytes * 4 + (1u << 20)) next->data = std::move(g.spare), next->room = g.spare_room, g.spare_room = 0;
+        std::FILE *const file = g.file;
+        lock.unlock();
+        if (!next->data) next->data.reset(new (std::nothrow) std::uint8_t[bytes]), next->room = next->data ? bytes : 0;
+        const std::size_t got = !next->data ? 0 : next->sector >= kBeside ? read_beside(static_cast<std::uint64_t>(next->sector - kBeside) * kSector, next->data.get(), bytes)
+                                                                          : file ? read_file(file, static_cast<std::uint64_t>(next->sector) * kSector, next->data.get(), bytes) : 0;
+        lock.lock();
+        next->got = got, next->state = Piece::there;
+        g.done.notify_all();
+    }
+}
+void drop(State &g, std::list<Piece>::iterator p) {
+    if (p->room > g.spare_room && p->room <= (8u << 20)) g.spare = std::move(p->data), g.spare_room = p->room;
+    g.pieces.erase(p);
+}
+// The image at `path` from now on (empty: none)
+void start(const std::string &path) {
+    static const bool on = os::env("PS2_DISC_AHEAD") != "0";
+    if (!g_state && (!on || path.empty())) return;
+    std::FILE *file = path.empty() ? nullptr : os::open(path, "rb");
+    if (file) std::setvbuf(file, nullptr, _IONBF, 0);   // (large pieces, straight to their place)
+    const bool begins = !g_state;
+    if (begins) g_state = new State;
+    State &g = *g_state;
+    std::FILE *before;
+    {
+        std::unique_lock<std::mutex> lock(g.lock);
+        g.done.wait(lock, [&] { return std::none_of(g.pieces.begin(), g.pieces.end(), [](const Piece &p) { return p.state == Piece::reading; }); });
+        g.pieces.clear();
+        before = g.file, g.file = file;
+    }
+    if (before) std::fclose(before);
+    if (begins) std::thread(loop).detach();
+}
+void ask(std::uint32_t sector, std::uint32_t count) {
+    if (!g_state || !count || count > kLargest || sector >= kAgain) return;
+    State &g = *g_state;
+    const std::lock_guard<std::mutex> lock(g.lock);
+    if (sector < kBeside && !g.file) return;
+    std::uint32_t all = count;
+    for (const Piece &p : g.pieces) {
+        if (sector >= p.sector && sector + count <= p.sector + p.count) return;   // (asked for already)
+        all += p.count;
+    }
+    while (!g.pieces.empty() && (all > kRoom || g.pieces.size() >= kPieces)) {   // (what was asked for and never taken goes, the oldest first)
+        if (g.pieces.front().state != Piece::there) return;
+        all -= g.pieces.front().count, drop(g, g.pieces.begin());
+    }
+    g.pieces.emplace_back();
+    g.pieces.back().sector = sector, g.pieces.back().count = count;
+    g.asked.notify_one();
+}
+// The bytes there are of what was asked for, copied to `out`; -1 when it was not
+long long take(std::uint32_t sector, std::uint32_t count, void *out) {
+    if (!g_state || !count) return -1;
+    State &g = *g_state;
+    std::unique_lock<std::mutex> lock(g.lock);
+    const auto p = std::find_if(g.pieces.begin(), g.pieces.end(), [&](const Piece &q) { return sector >= q.sector && sector + count <= q.sector + q.count; });
+    if (p == g.pieces.end()) { ++g.on_the_spot; return -1; }
+    if (p->state != Piece::there) {
+        const auto from = std::chrono::steady_clock::now();
+        g.done.wait(lock, [&] { return p->state == Piece::there; });
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
+        ++g.waited, g.waited_ms += ms, g.longest_ms = std::max(g.longest_ms, ms);
+    }
+    if (!p->data) { drop(g, p); return -1; }   // (no memory for it)
+    const std::size_t at = static_cast<std::size_t>(sector - p->sector) * kSector, want = static_cast<std::size_t>(count) * kSector, have = p->got > at ? std::min(p->got - at, want) : 0;
+    std::memcpy(out, p->data.get() + at, have);
+    ++g.served, g.sectors += count;
+    if (sector + count == p->sector + p->count) drop(g, p);
+    return static_cast<long long>(have);
+}
+}  // namespace ahead
+}
+}
 
 namespace ps2::disc {
 
@@ -116,6 +271,7 @@ bool open(const std::string &path) {
             std::fclose(g_file);
             g_file = nullptr;
         }
+        ahead::start({});
         return true;
     }
     std::FILE *file = os::open(path, "rb");
@@ -134,16 +290,10 @@ bool open(const std::string &path) {
     // leaked nor kept locked.
     std::FILE *previous = g_file;
     g_file = file;
-    const bool opened = open(path, static_cast<std::uint64_t>(end), [file](std::uint64_t offset, void *out, std::size_t bytes) -> std::size_t {
-        // A failed seek reads nothing (read() then says "short read") instead of the sectors at the old position.
-#if defined(_WIN32)
-        if (_fseeki64(file, static_cast<long long>(offset), SEEK_SET) != 0) return 0;
-#else
-        if (fseeko(file, static_cast<off_t>(offset), SEEK_SET) != 0) return 0;
-#endif
-        return std::fread(out, 1, bytes, file);
-    });
+    ahead::start({});
+    const bool opened = open(path, static_cast<std::uint64_t>(end), [file](std::uint64_t offset, void *out, std::size_t bytes) -> std::size_t { return read_file(file, offset, out, bytes); });
     if (previous) std::fclose(previous);
+    if (opened) ahead::start(path);
     return opened;
 }
 
@@ -183,13 +333,54 @@ bool open(const std::string &name, std::uint64_t size, Reader reader, Probe prob
 
 bool is_open() { return static_cast<bool>(g_reader); }
 
+namespace {
+std::FILE *g_beside = nullptr;
+std::mutex g_beside_lock;   // (the second sound side, twin.cpp, reads too)
+}
+bool (*g_instead)(std::uint32_t, std::uint32_t, void *) = nullptr;
+void (*g_mend)(std::uint32_t, std::uint32_t, void *) = nullptr;
+void (*g_open_beside)() = nullptr;
+bool open_beside(const std::string &path) {
+    const std::lock_guard<std::mutex> lock(g_beside_lock);
+    if (g_beside) std::fclose(g_beside);
+    g_beside = os::open(path, "rb");
+    return g_beside != nullptr;
+}
+std::size_t read_beside(std::uint64_t offset, void *out, std::size_t size) {
+    const std::lock_guard<std::mutex> lock(g_beside_lock);
+    if (!g_beside) return 0;
+#if defined(_WIN32)
+    if (_fseeki64(g_beside, static_cast<long long>(offset), SEEK_SET) != 0) return 0;
+#else
+    if (fseeko(g_beside, static_cast<off_t>(offset), SEEK_SET) != 0) return 0;
+#endif
+    return std::fread(out, 1, size, g_beside);
+}
+
 bool read(std::uint32_t sector, std::uint32_t count, void *out) {
     if (!g_reader) return false;
+    static const bool every = os::env("PS2_TRACE_DISC") == "2";   // PS2_TRACE_DISC=2: every read, with its picture
+    if (every && g_indexed) std::fprintf(stderr, "[disc] frame %llu: sector %u count %u\n", static_cast<unsigned long long>(frame_count()), sector, count);
+    if (sector >= kAgain) {
+        if (!read(sector - kAgain, count, out)) return false;
+        if (g_mend) g_mend(sector, count, out);
+        return true;
+    }
+    if (sector >= kBeside) {
+        if (!g_beside && g_open_beside) g_open_beside();
+        const long long early = ahead::take(sector, count, out);
+        const std::size_t want = static_cast<std::size_t>(count) * kSector, got = early >= 0 ? static_cast<std::size_t>(early) : read_beside(static_cast<std::uint64_t>(sector - kBeside) * kSector, out, want);
+        if (got < want) std::memset(static_cast<std::uint8_t *>(out) + got, 0, want - got);
+        if (g_mend) g_mend(sector, count, out);
+        return got > 0 || !count;
+    }
+    if (g_instead && g_instead(sector, count, out)) return true;
     const cost::Timer time_it(cost::kDisc);
     const std::size_t want = static_cast<std::size_t>(count) * kSector;
     if (cost::g_on) cost::g_disc_bytes += want;
     const auto started = hitch::on() ? hitch::Clock::now() : hitch::Clock::time_point{};
-    const std::size_t got = g_reader(static_cast<std::uint64_t>(sector) * kSector, out, want);
+    const long long early = ahead::take(sector, count, out);
+    const std::size_t got = early >= 0 ? static_cast<std::size_t>(early) : g_reader(static_cast<std::uint64_t>(sector) * kSector, out, want);
     if (hitch::on()) {  // PS2_HITCH_LOG=<ms>: a disc read that held the game up (one third of the limit, since a frame has other work too)
         const double ms = hitch::ms_since(started);
         if (ms > hitch::threshold_ms() / 3) std::fprintf(stderr, "[hitch] disc read of %u sectors at sector %u (%.1f MB) took %.1f ms\n", count, sector, want / 1048576.0, ms);
@@ -235,7 +426,25 @@ void self_check() {
 }
 
 bool ready(std::uint32_t sector, std::uint32_t count) {
-    return !g_probe || g_probe(static_cast<std::uint64_t>(sector) * kSector, static_cast<std::size_t>(count) * kSector);
+    if (sector >= kBeside && sector < kAgain && !g_beside && g_open_beside) g_open_beside();
+    if (sector < kBeside || g_beside) ahead::ask(sector, count);
+    return sector >= kBeside || !g_probe || g_probe(static_cast<std::uint64_t>(sector) * kSector, static_cast<std::size_t>(count) * kSector);
+}
+bool read_ahead(std::uint32_t sector, std::uint32_t count, void *out) {
+    if (g_instead || !ahead::g_state) return false;
+    const cost::Timer time_it(cost::kDisc);
+    const long long got = ahead::take(sector, count, out), want = static_cast<long long>(count) * kSector;
+    if (got <= 0) return false;
+    if (cost::g_on) cost::g_disc_bytes += static_cast<std::uint64_t>(want);
+    if (got < want) std::memset(static_cast<std::uint8_t *>(out) + got, 0, static_cast<std::size_t>(want - got));
+    return true;
+}
+void report() {
+    if (!ahead::g_state) return;
+    ahead::State &g = *ahead::g_state;
+    const std::lock_guard<std::mutex> lock(g.lock);
+    std::fprintf(stderr, "[disc] read ahead by a thread of its own: %llu pieces, %.1f MB; the game waited for %llu of them (%.1f ms in all, %.1f at most) and read %llu itself\n", static_cast<unsigned long long>(g.served),
+                 static_cast<double>(g.sectors) * kSector / 1048576.0, static_cast<unsigned long long>(g.waited), g.waited_ms, g.longest_ms, static_cast<unsigned long long>(g.on_the_spot));
 }
 
 namespace {

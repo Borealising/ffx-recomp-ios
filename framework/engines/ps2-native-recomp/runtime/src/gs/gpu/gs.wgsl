@@ -10,6 +10,7 @@ struct Params {
 @group(0) @binding(5) var<storage, read_write> scratch: array<u32>;
 @group(0) @binding(6) var<storage, read> cache: array<u32>;
 @group(0) @binding(7) var<storage, read_write> decoded: array<u32>;
+@group(0) @binding(8) var<storage, read> data4: array<vec4<u32>>;   // `data` again, read four words at a time (raster_light)
 
 override SCALE: u32 = 1u;
 override TILE: u32 = 16u;
@@ -1137,6 +1138,7 @@ override CONTOUR_2D: bool = true;
 override CONTOUR_WIDTH: f32 = 0.8;
 var<private> contour_lo: vec2<i32> = vec2<i32>(-1000000);  // the texels the sprite covers: the curve reads no texel past them
 var<private> contour_hi: vec2<i32> = vec2<i32>(1000000);
+var<private> fine_shape: bool = false;     // squeezed for the wide screen: a step of its own width (sample_contour)
 var<private> contour_point: bool = false;  // a paletted piece read without filtering: drawn along its contours too
 // big_piece: a 2D piece of 128 texels or more drawn as two triangles with its texture one to one. Final Fantasy X's field backgrounds are
 // layers of such pieces (512 x 448) that meet at transparent texels. Filtered, or drawn along their contours, each layer's alpha fades out
@@ -1185,7 +1187,7 @@ fn sample_contour(s: Setup, x0: i32, y0: i32, fx: f32, fy: f32, k: u32) -> u32 {
     }
     let span = hi - lo;
     let t = clamp((curve - lo) / max(span, vec4<f32>(1e-3)), vec4<f32>(0.0), vec4<f32>(1.0));
-    let w = CONTOUR_WIDTH / f32(SCALE);
+    let w = select(CONTOUR_WIDTH / f32(SCALE), min(0.5, CONTOUR_WIDTH * 1.15 / f32(SCALE)), fine_shape);
     let x = clamp((t - vec4<f32>(0.5 - w)) / (2.0 * w), vec4<f32>(0.0), vec4<f32>(1.0));
     let edge = x * x * (vec4<f32>(3.0) - 2.0 * x);
     // how much of an edge: none below 40 of 255 between the four texels, all from 100 on
@@ -1351,6 +1353,8 @@ var<private> tex_dy: vec2<f32> = vec2<f32>(0.0);
 var<private> cell: bool = false;
 var<private> cell_lo: vec2<f32> = vec2<f32>(0.0);
 var<private> cell_hi: vec2<f32> = vec2<f32>(0.0);
+// it is a piece of a sheet that has a picture in HD (piece_cell): read half a texel inside, with or without the filter
+var<private> cell_deep: bool = false;
 // which of the triangle's edges (bit n: the edge opposite corner n) lies along the cell's border, in the texture
 var<private> cell_edges: u32 = 0u;
 
@@ -1359,6 +1363,15 @@ var<private> cell_edges: u32 = 0u;
 // of the world, and a band of sky 48 texels high sits beside an unblended sky: the console-centre rule there drew a line, 2026-12-18.)
 fn cell_clamp(s: Setup, t0: vec4<f32>, t1: vec4<f32>, t2: vec4<f32>) {
     _ = cell_box(s, t0, t1, t2);
+}
+
+// The same for a piece of the wide screen's HUD whose sheet has a picture in HD: lo and hi are its first texel and the one after its last. That picture was made of the whole sheet,
+// so at the piece's edge there is some of its neighbour in it, and the samples there read half a texel past it: thin dark lines under each row of Final Fantasy X's menus (27/12)
+fn piece_cell(lo: vec2<f32>, hi: vec2<f32>) {
+    cell = true;
+    cell_deep = true;
+    cell_lo = lo;
+    cell_hi = max(hi, lo + vec2<f32>(1.0));
 }
 
 fn on_border(a: vec2<f32>, b: vec2<f32>, lo: vec2<f32>, hi: vec2<f32>) -> bool {
@@ -1404,9 +1417,10 @@ fn sample(s: Setup, uin_raw: f32, vin_raw: f32, k: u32) -> u32 {
     var uin = uin_raw;
     var vin = vin_raw;
     if (cell) {  // a cell of a sheet (cell_clamp): nearest reads stay on its texels, bilinear ones blend only between them
-        let inset = select(0.004, 0.5, has(s, F_BILINEAR));  // (more than NEAREST_EPS: the last texel of the cell)
-        uin = clamp(uin, cell_lo.x + select(0.0, 0.5, has(s, F_BILINEAR)), cell_hi.x - inset);
-        vin = clamp(vin, cell_lo.y + select(0.0, 0.5, has(s, F_BILINEAR)), cell_hi.y - inset);
+        let deep = cell_deep || has(s, F_BILINEAR);
+        let inset = select(0.004, 0.5, deep);  // (more than NEAREST_EPS: the last texel of the cell)
+        uin = clamp(uin, cell_lo.x + select(0.0, 0.5, deep), cell_hi.x - inset);
+        vin = clamp(vin, cell_lo.y + select(0.0, 0.5, deep), cell_hi.y - inset);
     }
     if (rt_copy) {
         return sample_scaled(s, uin, vin);
@@ -2206,6 +2220,27 @@ fn z_at(p: u32, d: f32) -> u32 {
     return z0 - u32(min(-step, f32(z0)));
 }
 
+// How wide and how high one pixel of the console is in a shape of the wide screen's HUD (kFine, gs.cpp wide_hud): squeezed to 3/4 across (5/6 with kTen), a page's to 21/26 (kPage; 35/39), and with kLow to 21/26 down; a piece of a
+// picture cut in strips (kOpen): as its own strip was
+fn fine_pixel(marks: u32, size: vec2<f32>, texels: vec2<f32>) -> vec2<f32> {
+    if ((marks & 0x1000u) != 0u) {
+        return size / max(texels, vec2<f32>(0.01));
+    }
+    let ten = (marks & 0x4000u) != 0u;
+    let less = select(21.0 / 26.0, 35.0 / 39.0, ten);
+    return vec2<f32>(select(select(0.75, 5.0 / 6.0, ten), less, (marks & 0x8000u) != 0u), select(1.0, less, (marks & 0x2000u) != 0u));
+}
+
+// The texels the console reads of an upright rectangle drawn as triangles (one's corners, in texels and in pixels), at its pixels' corners: from the first corner's, which may lie in the
+// middle of a texel, to one less than the last one's; from the other end where the texture runs backwards. One more, the neighbour on the sheet, showed as a thin line at the right
+// (Final Fantasy X's list of items in 16:10, 27/12). Along the level edge and the upright one, whichever it follows. First texel (xy), last one (zw)
+fn piece_texels(e0: vec2<f32>, e1: vec2<f32>, e2: vec2<f32>, p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>) -> vec4<f32> {
+    let ea = select(select(e0 - e2, e2 - e1, p1.y == p2.y), e1 - e0, p0.y == p1.y) * sign(select(select(p0.x - p2.x, p2.x - p1.x, p1.y == p2.y), p1.x - p0.x, p0.y == p1.y));
+    let eb = select(select(e0 - e2, e2 - e1, p1.x == p2.x), e1 - e0, p0.x == p1.x) * sign(select(select(p0.y - p2.y, p2.y - p1.y, p1.x == p2.x), p1.y - p0.y, p0.x == p1.x));
+    let back = select(vec2<f32>(0.0), vec2<f32>(1.0), ea + eb < vec2<f32>(0.0));
+    return vec4<f32>(floor(min(e0, min(e1, e2)) + back + 0.07), floor(max(e0, max(e1, e2)) + back - 0.93));
+}
+
 fn edge_in(w: f32, inclusive: u32) -> bool {
     return w > 0.0 || (w == 0.0 && inclusive != 0u);
 }
@@ -2239,10 +2274,12 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
     upscaled_source = V_UPSCALED && !LAYER_ONLY && (data[p + 1u] & 0x100u) != 0u;
     var at: Attr;
     sharp_sprite = false;
+    fine_shape = false;
     contour_point = false;
     big_piece = false;
     photo = false;
     cell = false;
+    cell_deep = false;
     cell_edges = 0u;
     switch kind {
         case 0u {
@@ -2256,16 +2293,22 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             let x2 = fat(p + 8u);
             let y2 = fat(p + 9u);
             let inv = fat(p + 10u);
-            let s0 = cross2(x1 - px, y2 - py, x2 - px, y1 - py) * inv;
-            let s1 = cross2(x2 - px, y0 - py, x0 - px, y2 - py) * inv;
-            let c2 = cross2(x0 - px, y1 - py, x1 - px, y0 - py) * inv;
+            // The HUD and the menus of the wide screen (kFine, gs.cpp wide_hud) are squeezed, so their corners lie between the console's pixels: they
+            // cover the samples whose middle lies in them. By the console's pixels they lost up to one at the left and read the next picture of the
+            // sheet at the right (Final Fantasy X's HP without the first stroke of its H, 27/12).
+            let fine = V_TRI_2D && !LAYER_ONLY && (data[p + 1u] & 0x800u) != 0u;
+            let mx = select(px, px + 0.5 / f32(SCALE), fine);
+            let my = select(py, py + 0.5 / f32(SCALE), fine);
+            let s0 = cross2(x1 - mx, y2 - my, x2 - mx, y1 - my) * inv;
+            let s1 = cross2(x2 - mx, y0 - my, x0 - mx, y2 - my) * inv;
+            let c2 = cross2(x0 - mx, y1 - my, x1 - mx, y0 - my) * inv;
             let inclusive = data[p + 27u];
             // An edge that is exactly horizontal or vertical decides coverage at the console pixel's centre, as a sprite does
             // below: 2D pieces laid side by side for the console's grid (Digital Devil Saga's solar-noise dial is two
             // rectangles, x 27-56.5 and 57-86.5) leave a gap narrower than a pixel that covers no console pixel centre but
             // does cover the finer samples of a scaled picture (a seam). Slanted edges keep the finer samples.
-            let cx = f32(x);
-            let cy = f32(y);
+            let cx = select(f32(x), mx, fine);
+            let cy = select(f32(y), my, fine);
             // Only for half of an upright rectangle (one horizontal and one vertical edge) at one depth, i.e. a 2D piece: its
             // other half shares the slanted edge and tests it the same way. A triangle with a single straight edge next to other
             // triangles' slanted edges would decide that line differently from its neighbours (specks along the dial's inner
@@ -2274,7 +2317,7 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             let flat = y0 == y1 || y1 == y2 || y2 == y0;
             let upright = x0 == x1 || x1 == x2 || x2 == x0;
             let level = fat(p + 25u) == 0.0 && fat(p + 26u) == 0.0;
-            let rect = LAYER_ONLY || (SCALE > 1u && flat && upright && level && has(s, F_TME));
+            let rect = LAYER_ONLY || ((SCALE > 1u || fine) && flat && upright && level && has(s, F_TME));
             let a0 = rect && (x1 == x2 || y1 == y2);
             let a1 = rect && (x2 == x0 || y2 == y0);
             let a2 = rect && (x0 == x1 || y0 == y1);
@@ -2299,7 +2342,7 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             // the pixel's centre, as on the console, and takes its colour, texture coordinates and depth from that centre, not from
             // beyond the shape. Both halves see the same rectangle, so each such sample is taken by exactly one of them; a sliver
             // whose straight edge passes a pixel centre does not spread into the rows beyond it (lines along the rain ripples).
-            let inside = px >= rx0 && px < rx1 && py >= ry0 && py < ry1;
+            let inside = mx >= rx0 && mx < rx1 && my >= ry0 && my < ry1;
             let at_s = !rect || inside;
             // A cell of a sheet (cell_clamp: fog, clouds, skies made of quads that each show one cell of a texture) is covered as on
             // the console, at the console pixel's centre: its quads meet along slanted edges that leave hairline gaps and overlaps
@@ -2349,6 +2392,37 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             // sample_layer gives that texel, as sample did)
             if (LAYER_ONLY) {
                 big_piece = true;
+            } else if (fine) {
+                if (rect && has(s, F_FST)) {   // (as below, with the console's pixel as wide as the squeeze left it)
+                    let e0 = vertex_tex(p, 0u).xy / 16.0;
+                    let e1 = vertex_tex(p, 1u).xy / 16.0;
+                    let e2 = vertex_tex(p, 2u).xy / 16.0;
+                    let lo = min(e0, min(e1, e2));
+                    let hi = max(e0, max(e1, e2));
+                    let size = vec2<f32>(rx1 - rx0, ry1 - ry0);
+                    let whole = fine_pixel(data[p + 1u], size, hi - lo);
+                    qx = mx - 0.5 * whole.x;
+                    qy = my - 0.5 * whole.y;
+                    let hd = V_DEC && s.dec != 0xFFFFFFFFu && ((s.dec >> 28u) & 7u) > 0u;
+                    let open = (data[p + 1u] & 0x1000u) != 0u;
+                    if (hd && !open && !upscaled_source && !mip_levels(s)) {
+                        let texels = piece_texels(e0, e1, e2, vec2<f32>(x0, y0), vec2<f32>(x1, y1), vec2<f32>(x2, y2));
+                        piece_cell(texels.xy, texels.zw + vec2<f32>(1.0));
+                    } else if (hd || upscaled_source || mip_levels(s)) {
+                    } else if (SHARP != 0u && CONTOUR_2D && (has(s, F_BILINEAR) || paletted_psm(s.tpsm)) && all(abs((hi - lo) * whole - size) <= size * 0.02 + 0.07)) {
+                        sharp_sprite = true;
+                        fine_shape = true;
+                        contour_point = !has(s, F_BILINEAR);
+                        if (!open) {
+                            let texels = piece_texels(e0, e1, e2, vec2<f32>(x0, y0), vec2<f32>(x1, y1), vec2<f32>(x2, y2));
+                            contour_lo = vec2<i32>(texels.xy);
+                            contour_hi = vec2<i32>(texels.zw);
+                        }
+                    } else if (has(s, F_BILINEAR) && !open) {
+                        qx = clamp(qx, rx0, max(rx0, rx1 - whole.x));
+                        qy = clamp(qy, ry0, max(ry0, ry1 - whole.y));
+                    }
+                }
             } else if (V_TRI_2D && rect && SHARP != 0u && CONTOUR_2D && has(s, F_FST) && !upscaled_source && !mip_levels(s) &&
                 (has(s, F_BILINEAR) || paletted_psm(s.tpsm)) && !(s.dec != 0xFFFFFFFFu && ((s.dec >> 28u) & 7u) > 0u)) {
                 let e0 = vertex_tex(p, 0u).xy / 16.0;
@@ -2370,7 +2444,7 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
                     qy = py + centre;
                 }
             }
-            if (rect && EDGE_CLAMP && !upscaled_source) {
+            if (rect && EDGE_CLAMP && !upscaled_source && !fine) {
                 let ax = ceil(rx0);
                 let ay = ceil(ry0);
                 qx = clamp(qx, ax, max(ax, ceil(rx1) - 1.0));
@@ -2443,13 +2517,26 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
                 du = du / q * f32(1u << s.tw);
                 dv = dv / q * f32(1u << s.th);
             }
+            // (squeezed for the wide screen: see the triangles above)
+            let fine = (data[p + 1u] & 0x800u) != 0u;
+            let open = fine && (data[p + 1u] & 0x1000u) != 0u;
+            var whole = vec2<f32>(1.0);
+            if (fine) {
+                whole = fine_pixel(data[p + 1u], abs(vec2<f32>(dx, dy)), abs(vec2<f32>(du, dv)));
+            }
             // one texel to one pixel at the PS2's resolution (within 2 %): 2D art drawn at its own size
-            sharp_sprite = V_SPRITE_TEX && SHARP != 0u && SCALE > 1u && abs(abs(du) - abs(dx)) <= abs(dx) * 0.02 && abs(abs(dv) - abs(dy)) <= abs(dy) * 0.02;
+            sharp_sprite = V_SPRITE_TEX && SHARP != 0u && (SCALE > 1u || fine) && abs(abs(du) * whole.x - abs(dx)) <= abs(dx) * 0.02 && abs(abs(dv) * whole.y - abs(dy)) <= abs(dy) * 0.02;
+            fine_shape = fine;
             contour_lo = vec2<i32>(-1000000);
             contour_hi = vec2<i32>(1000000);
-            if (sharp_sprite && has(s, F_FST)) {  // (a piece cut from a sheet of letters or icons: its neighbours stay out of the curve)
+            if (sharp_sprite && has(s, F_FST) && !open) {  // (a piece cut from a sheet of letters or icons: its neighbours stay out of the curve)
                 contour_lo = vec2<i32>(floor(min(a.xy, b.xy) / 16.0));
                 contour_hi = vec2<i32>(ceil(max(a.xy, b.xy) / 16.0)) - vec2<i32>(1);
+                if (fine) {   // (the texels the console reads: see the triangles)
+                    let back = select(vec2<f32>(0.0), vec2<f32>(1.0), vec2<f32>(du * dx, dv * dy) < vec2<f32>(0.0));
+                    contour_lo = vec2<i32>(floor(min(a.xy, b.xy) / 16.0 + back + 0.07));
+                    contour_hi = vec2<i32>(floor(max(a.xy, b.xy) / 16.0 + back - 0.93));
+                }
             }
             // The GS samples a pixel at its top left corner, and 2D art is laid out for that: a sprite from x.5 with texels from u.5
             // puts every pixel on a texel centre. Upscaled, the samples x, x + 1/SCALE ... spread from that corner
@@ -2458,7 +2545,15 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             let centre = select(0.0, 0.5 / f32(SCALE) - 0.5, SCALE > 1u);
             var ux = px + centre;
             var uy = py + centre;
+            if (fine) {
+                ux = px + 0.5 / f32(SCALE) - 0.5 * whole.x;
+                uy = py + 0.5 / f32(SCALE) - 0.5 * whole.y;
+            }
             let is_hd_override = V_DEC && s.dec != 0xFFFFFFFFu && ((s.dec >> 28u) & 7u) > 0u;
+            if (is_hd_override && fine && !open && has(s, F_FST) && !upscaled_source && !mip_levels(s)) {   // (a piece of a sheet in HD: see the triangles)
+                let back = select(vec2<f32>(0.0), vec2<f32>(1.0), vec2<f32>(du * dx, dv * dy) < vec2<f32>(0.0));
+                piece_cell(floor(min(a.xy, b.xy) / 16.0 + back + 0.07), floor(max(a.xy, b.xy) / 16.0 + back - 0.93) + vec2<f32>(1.0));
+            }
             let direct = s.tpsm == 0x00u || s.tpsm == 0x01u || s.tpsm == 0x02u || s.tpsm == 0x0Au || s.tpsm >= 0x30u;
             // (a bilinear read of an upscaled picture is exact one to one by itself: snapped, all its samples would read the same spot)
             var point = has(s, F_TME) && !is_hd_override && (!has(s, F_BILINEAR) || (direct && !upscaled_source)) && !mip_levels(s);
@@ -2483,15 +2578,15 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
                 photo_lo = vec2<f32>(min(a.x, b.x), min(a.y, b.y)) / 16.0;
                 photo_hi = vec2<f32>(max(a.x, b.x), max(a.y, b.y)) / 16.0;
             }
-            if (point && abs(du) >= abs(dx) * 0.999) {
+            if (point && !fine && abs(du) >= abs(dx) * 0.999) {
                 ux = f32(x);
             }
-            if (point && abs(dv) >= abs(dy) * 0.999) {
+            if (point && !fine && abs(dv) >= abs(dy) * 0.999) {
                 uy = f32(y);
             }
-            let cx = f32(x);
-            let cy = f32(y);
-            if (SCALE > 1u && (cx < min(x0, x0 + dx) || cx >= max(x0, x0 + dx) || cy < min(y0, y0 + dy) || cy >= max(y0, y0 + dy))) {
+            let cx = select(f32(x), px + 0.5 / f32(SCALE), fine);
+            let cy = select(f32(y), py + 0.5 / f32(SCALE), fine);
+            if ((SCALE > 1u || fine) && (cx < min(x0, x0 + dx) || cx >= max(x0, x0 + dx) || cy < min(y0, y0 + dy) || cy >= max(y0, y0 + dy))) {
                 return;
             }
             // Upscaled, the extra samples of the last native pixel row and column sit past it (x + 1/3, x + 2/3 ...), so a bilinear
@@ -2499,7 +2594,12 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             // line along that edge (button icons cut from a sheet get a dark line under them). Keep the sample within the native
             // pixels the sprite covers: inside it still blends smoothly, at its edges it ends on its own texels as at native size.
             // (An upscaled picture read by its own samples needs no such clamp: they lie inside the native pixels the sprite covers.)
-            if (SCALE > 1u && !upscaled_source) {
+            if (fine) {
+                if (!upscaled_source && !is_hd_override && !open && has(s, F_BILINEAR) && !(sharp_sprite && CONTOUR_2D)) {
+                    ux = clamp(ux, min(x0, x0 + dx), max(min(x0, x0 + dx), max(x0, x0 + dx) - whole.x));
+                    uy = clamp(uy, min(y0, y0 + dy), max(min(y0, y0 + dy), max(y0, y0 + dy) - whole.y));
+                }
+            } else if (SCALE > 1u && !upscaled_source) {
                 let ax = ceil(min(x0, x0 + dx));
                 let ay = ceil(min(y0, y0 + dy));
                 ux = clamp(ux, ax, max(ax, ceil(max(x0, x0 + dx)) - 1.0));
@@ -2643,6 +2743,20 @@ fn decode(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn snapshot(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x + gid.y * 64u * 1024u;
     if (i >= prm(1u)) {
+        return;
+    }
+    if (prm(4u) != 0u) {   // only the pixels the batch's textures read: prm 4 rectangles of the picture (gpu.cpp small_copies), each with the number of its first pixel
+        let table = prm(5u);
+        let n = i / (SCALE * SCALE);
+        var r = 0u;
+        while (r + 1u < prm(4u) && data[table + 8u + r * 3u] <= n) {
+            r = r + 1u;
+        }
+        let m = n - data[table + 5u + r * 3u];
+        let at = data[table + 6u + r * 3u];
+        let across = data[table + 7u + r * 3u];
+        let word = addr(fmt_at(table), (at & 0xFFFFu) + m % across, (at >> 16u) + m / across).word * SCALE * SCALE + i % (SCALE * SCALE);
+        scratch[word - prm(0u) * SCALE * SCALE] = atomicLoad(&vram[word]);
         return;
     }
     let run = prm(3u) * SCALE * SCALE;
@@ -2827,5 +2941,573 @@ fn raster(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) l
             s.mip = data[s.mip_at];
         }
         shade_at(p, s, x, y, k, px, py);
+    }
+}
+
+// The light program (27/12): tiles all of whose shapes are of the plain kinds that make up nearly all of a 3D picture and its effects (gpu.cpp
+// light_shape: triangles and sprites, without a texture or with a decoded, bilinear, modulated one, drawn on a 24- or 32-bit picture, no
+// destination alpha test, no mipmap levels, no 2D art). The same sums as shade_at, sample and plot, in one place and in the same order, so the
+// pictures are the same to the bit; what makes it light is what is not there: a shape's words are read four at a time (data4) instead of one by
+// one, its set-up is three such reads (light_setups in gpu.cpp) instead of forty words, whether it is half of an upright rectangle or a cell of a
+// sheet is worked out once by the processor instead of at every sample, and the sample's colour and depth stay in registers from one shape to
+// the next and are written once at the end. Final Fantasy X's spells lay up to 130 layers of smoke and glow one over another: Demi's took
+// 1.6 ms for a sixth of the screen on an RTX 4090 at 4x and half of that here.
+override L_TEX: bool = true;      // some shape has a texture
+override L_FOG: bool = true;      // some shape has fog
+override L_MIN: bool = true;      // some texture may be smaller than the samples (MIN_FILTER)
+override L_CELL: bool = true;     // some shape is a cell of a sheet (cell_box)
+override L_RECT: bool = true;     // some shape is half of an upright rectangle at one depth (shade_at's `rect`)
+override L_SPRITE: bool = true;   // some shape is a sprite
+override L_COPY: bool = true;     // some shape reads the picture the GS draws, at its full size (upscaled_source)
+override L_RAW: bool = true;      // some texture is read as it lies in the upper byte of a picture (PSMT8H, PSMT4HL, PSMT4HH), through its palette
+override L_NEAR: bool = true;     // some texture is read without a filter
+override L_ADD: bool = false;     // the shapes only add light (ADD_ONLY): summed here, and the picture gets the sum at the end (add_end)
+override L_WEIGHT: u32 = 0u;      // how third_weight rounds: 1 as NVIDIA's compiler does it in shade_at (gpu.cpp)
+const LIGHT_RECT: u32 = 0x10000u;      // word 1 of a record (gpu.cpp kLightRect, kLightCell, kLightNearest)
+const LIGHT_CELL: u32 = 0x20000u;
+const LIGHT_NEAREST: u32 = 0x40000u;   // (a copy read without a filter)
+
+// (z_at with the depth of the first corner at hand)
+fn z_from(z0: u32, d: f32) -> u32 {
+    let step = floor(d);
+    if (step >= 0.0) {
+        return z0 + u32(min(step, f32(0xFFFFFFFFu - z0)));
+    }
+    return z0 - u32(min(-step, f32(z0)));
+}
+
+fn bytes4(c: u32) -> vec4<f32> {
+    return vec4<f32>(f32(c & 0xFFu), f32((c >> 8u) & 0xFFu), f32((c >> 16u) & 0xFFu), f32(c >> 24u));
+}
+
+// The third weight: 1.0 - w0 - w1 in shade_at, where the compiler of NVIDIA's driver takes the division out (1 - (k0 + k1) / area, one rounding fewer).
+// Written out that way here (L_WEIGHT) the pictures are the same to the bit on its cards (27/12); left to the compiler, a point in a hundred thousand
+// came out one step of 255 off.
+fn third_weight(w0: f32, w1: f32, k0: f32, k1: f32, inv: f32) -> f32 {
+    if (L_WEIGHT == 1u) {
+        return fma(-(k0 + k1), inv, 1.0);
+    }
+    return 1.0 - w0 - w1;
+}
+
+// One bilinear read of a decoded texture (sample and fetch_at): `size` and `mu`, `mv`, `dec` as light_setups has them
+fn light_tap(uin: f32, vin: f32, modes: u32, size: u32, mu: u32, mv: u32, dec: u32) -> u32 {
+    let hd = (dec >> 28u) & 7u;   // (an HD texture has 2^hd texels for each of the game's)
+    let tw = (size & 0xFFu) + hd;
+    let th = ((size >> 8u) & 0xFFu) + hd;
+    let u = uin * f32(1u << hd) - 0.5;
+    let v = vin * f32(1u << hd) - 0.5;
+    let x0 = i32(floor(u));
+    let y0 = i32(floor(v));
+    let wu = (modes >> 24u) & 3u;
+    let wv = (modes >> 26u) & 3u;
+    let low = (1u << hd) - 1u;
+    let lo = vec2<u32>(select((mu & 0xFFFFu) << hd, ((mu & 0xFFFFu) << hd) | low, wu == 3u), select((mv & 0xFFFFu) << hd, ((mv & 0xFFFFu) << hd) | low, wv == 3u));
+    let hi = vec2<u32>(select((((mu >> 16u) + 1u) << hd) - 1u, (mu >> 16u) << hd, wu == 3u), select((((mv >> 16u) + 1u) << hd) - 1u, (mv >> 16u) << hd, wv == 3u));
+    let xa = u32(wrap_coord(x0, 1 << tw, wu, lo.x, hi.x));
+    let xb = u32(wrap_coord(x0 + 1, 1 << tw, wu, lo.x, hi.x));
+    let ya = (dec & 0x0FFFFFFFu) + (u32(wrap_coord(y0, 1 << th, wv, lo.y, hi.y)) << tw);
+    let yb = (dec & 0x0FFFFFFFu) + (u32(wrap_coord(y0 + 1, 1 << th, wv, lo.y, hi.y)) << tw);
+    let end = arrayLength(&decoded) - 1u;
+    return blend4(decoded[min(ya + xa, end)], decoded[min(ya + xb, end)], decoded[min(yb + xa, end)], decoded[min(yb + xb, end)], u - f32(x0), v - f32(y0));
+}
+
+// The texel at a place, without a filter (sample and fetch), of a decoded or HD texture
+fn light_near(uin: f32, vin: f32, modes: u32, size: u32, mu: u32, mv: u32, dec: u32) -> u32 {
+    let hd = (dec >> 28u) & 7u;
+    let tw = (size & 0xFFu) + hd;
+    let th = ((size >> 8u) & 0xFFu) + hd;
+    let wu = (modes >> 24u) & 3u;
+    let wv = (modes >> 26u) & 3u;
+    let low = (1u << hd) - 1u;
+    let lo = vec2<u32>(select((mu & 0xFFFFu) << hd, ((mu & 0xFFFFu) << hd) | low, wu == 3u), select((mv & 0xFFFFu) << hd, ((mv & 0xFFFFu) << hd) | low, wv == 3u));
+    let hi = vec2<u32>(select((((mu >> 16u) + 1u) << hd) - 1u, (mu >> 16u) << hd, wu == 3u), select((((mv >> 16u) + 1u) << hd) - 1u, (mv >> 16u) << hd, wv == 3u));
+    let x = u32(wrap_coord(nearest(uin * f32(1u << hd)), 1 << tw, wu, lo.x, hi.x));
+    let y = u32(wrap_coord(nearest(vin * f32(1u << hd)), 1 << th, wv, lo.y, hi.y));
+    return decoded[min((dec & 0x0FFFFFFFu) + (y << tw) + x, arrayLength(&decoded) - 1u)];
+}
+
+// One texel of a texture in the upper byte of a picture: `how` is its palette's first colour | shift << 24 | 0x40000000 for a 4-bit one
+fn light_raw_tap(page: u32, n: u32, k: u32, how: u32) -> u32 {
+    let word = ((page + (n << 2u)) & 0x3FFFFFu) >> 2u;
+    var raw = 0u;
+    if (in_snapshot(word)) {
+        raw = scratch[(word - snapshot_lo) * SCALE * SCALE + k];
+    } else {
+        raw = atomicLoad(&vram[word * SCALE * SCALE + k]);
+    }
+    return clut[(how & 0xFFFFFFu) + ((raw >> ((how >> 24u) & 31u)) & select(0xFFu, 0xFu, (how & 0x40000000u) != 0u))];
+}
+
+fn light_raw(uin: f32, vin: f32, modes: u32, size: u32, mu: u32, mv: u32, s2: vec4<u32>, k: u32, point: bool) -> u32 {
+    let tw = size & 0xFFu;
+    let th = (size >> 8u) & 0xFFu;
+    let wu = (modes >> 24u) & 3u;
+    let wv = (modes >> 26u) & 3u;
+    let u = uin - 0.5;
+    let v = vin - 0.5;
+    var x0 = i32(floor(u));
+    var y0 = i32(floor(v));
+    if (point) {
+        x0 = nearest(uin);
+        y0 = nearest(vin);
+    }
+    let xa = u32(wrap_coord(x0, 1 << tw, wu, mu & 0xFFFFu, mu >> 16u));
+    let ya = u32(wrap_coord(y0, 1 << th, wv, mv & 0xFFFFu, mv >> 16u));
+    let pxa = (xa >> 6u) * 8192u + s2.y;
+    let pya = (ya >> 5u) * s2.z * 8192u;
+    let nxa = spread_x(xa);
+    let nya = spread_y(ya);
+    let t00 = light_raw_tap(pxa + pya, nxa | nya, k, s2.w);
+    if (point) {
+        return t00;
+    }
+    let xb = u32(wrap_coord(x0 + 1, 1 << tw, wu, mu & 0xFFFFu, mu >> 16u));
+    let yb = u32(wrap_coord(y0 + 1, 1 << th, wv, mv & 0xFFFFu, mv >> 16u));
+    let pxb = (xb >> 6u) * 8192u + s2.y;
+    let pyb = (yb >> 5u) * s2.z * 8192u;
+    let nxb = spread_x(xb);
+    let nyb = spread_y(yb);
+    return blend4(t00, light_raw_tap(pxb + pya, nxb | nya, k, s2.w), light_raw_tap(pxa + pyb, nxa | nyb, k, s2.w), light_raw_tap(pxb + pyb, nxb | nyb, k, s2.w), u - f32(x0), v - f32(y0));
+}
+
+// A read of a texture that is not the picture itself: as it lies in the memory, without a filter, or between four decoded texels
+fn light_texel(u: f32, v: f32, modes: u32, s1: vec4<u32>, s2: vec4<u32>, k: u32, point: bool, raw: bool) -> u32 {
+    if (L_RAW && raw) {
+        return light_raw(u, v, modes, s1.x, s1.y, s1.z, s2, k, L_NEAR && point);
+    }
+    if (L_NEAR && point) {
+        return light_near(u, v, modes, s1.x, s1.y, s1.z, s1.w);
+    }
+    return light_tap(u, v, modes, s1.x, s1.y, s1.z, s1.w);
+}
+
+// One sample of the picture (tap32 and convert): `like` is the alpha of a 24-bit texel | 256 with none for black | 512 for a 24-bit one
+fn light_copy_tap(page: u32, n: u32, k: u32, like: u32) -> u32 {
+    let word = ((page + (n << 2u)) & 0x3FFFFFu) >> 2u;
+    var raw = 0u;
+    if (in_snapshot(word)) {
+        raw = scratch[(word - snapshot_lo) * SCALE * SCALE + k];
+    } else {
+        raw = atomicLoad(&vram[word * SCALE * SCALE + k]);
+    }
+    if ((like & 512u) == 0u) {
+        return raw;
+    }
+    raw = raw & 0xFFFFFFu;
+    return raw | select((like & 0xFFu) << 24u, 0u, (like & 256u) != 0u && raw == 0u);
+}
+
+// A read of the picture the GS draws, between its own samples (sample_upscaled) or, `nearest`, the texel's sample at this sample's place (fetch)
+fn light_copy(uin: f32, vin: f32, modes: u32, size: u32, mu: u32, mv: u32, s2: vec4<u32>, k: u32, point: bool) -> u32 {
+    let tw = size & 0xFFu;
+    let th = (size >> 8u) & 0xFFu;
+    let wu = (modes >> 24u) & 3u;
+    let wv = (modes >> 26u) & 3u;
+    let n = i32(SCALE);
+    var x0 = 0;
+    var y0 = 0;
+    var x1 = 0;
+    var y1 = 0;
+    var fx = 0.0;
+    var fy = 0.0;
+    if (point) {
+        x0 = nearest(uin) * n;
+        y0 = nearest(vin) * n;
+    } else {
+        let u = uin * f32(SCALE) - 0.5;
+        let v = vin * f32(SCALE) - 0.5;
+        x0 = i32(floor(u));
+        y0 = i32(floor(v));
+        fx = u - f32(x0);
+        fy = v - f32(y0);
+    }
+    x1 = x0 + 1;
+    y1 = y0 + 1;
+    let tx0 = select(x0 / n, (x0 - n + 1) / n, x0 < 0);
+    let tx1 = select(x1 / n, (x1 - n + 1) / n, x1 < 0);
+    let ty0 = select(y0 / n, (y0 - n + 1) / n, y0 < 0);
+    let ty1 = select(y1 / n, (y1 - n + 1) / n, y1 < 0);
+    let xa = u32(wrap_coord(tx0, 1 << tw, wu, mu & 0xFFFFu, mu >> 16u));
+    let xb = u32(wrap_coord(tx1, 1 << tw, wu, mu & 0xFFFFu, mu >> 16u));
+    let ya = u32(wrap_coord(ty0, 1 << th, wv, mv & 0xFFFFu, mv >> 16u));
+    let yb = u32(wrap_coord(ty1, 1 << th, wv, mv & 0xFFFFu, mv >> 16u));
+    let pxa = (xa >> 6u) * 8192u + s2.y;
+    let pxb = (xb >> 6u) * 8192u + s2.y;
+    let pya = (ya >> 5u) * s2.z * 8192u;
+    let pyb = (yb >> 5u) * s2.z * 8192u;
+    let nxa = spread_x(xa);
+    let nxb = spread_x(xb);
+    let nya = spread_y(ya);
+    let nyb = spread_y(yb);
+    if (point) {
+        return light_copy_tap(pxa + pya, nxa | nya, k, s2.w);
+    }
+    let ka = u32(x0 - tx0 * n);
+    let kb = u32(x1 - tx1 * n);
+    let ra = u32(y0 - ty0 * n) * SCALE;
+    let rb = u32(y1 - ty1 * n) * SCALE;
+    return blend4(light_copy_tap(pxa + pya, nxa | nya, ra + ka, s2.w), light_copy_tap(pxb + pya, nxb | nya, ra + kb, s2.w),
+                  light_copy_tap(pxa + pyb, nxa | nyb, rb + ka, s2.w), light_copy_tap(pxb + pyb, nxb | nyb, rb + kb, s2.w), fx, fy);
+}
+
+@compute @workgroup_size(TILE, TILE)
+fn raster_light(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let index = wid.x + wid.y * 1024u;
+    if (index >= prm(3u)) {
+        return;
+    }
+    var tile_index = index;
+    if (prm(10u) != 0u) {   // (a group of the batch's tiles: see raster)
+        tile_index = data[prm(10u) + index];
+    }
+    let tile = prm(0u) + tile_index * 2u;
+    let origin = data[tile];
+    let first = uni(data[tile + 1u]);
+    let last = uni(data[tile + 3u]);
+    if (first >= last) {
+        return;
+    }
+    let sx = (origin & 0xFFFFu) * TILE + lid.x;
+    let sy = (origin >> 16u) * TILE + lid.y;
+    let x = i32(sx / SCALE);
+    let y = i32(sy / SCALE);
+    let k = (sy % SCALE) * SCALE + sx % SCALE;
+    let cx = f32(x);
+    let cy = f32(y);
+    let px = cx + f32(sx % SCALE) / f32(SCALE);
+    let py = cy + f32(sy % SCALE) / f32(SCALE);
+    if (L_COPY || L_RAW) {   // (the copy of the picture as it was before the batch: snapshot_batch)
+        snapshot_lo = prm(5u);
+        snapshot_hi = prm(6u);
+        snapshot_stride = max(prm(7u), 1u);
+        snapshot_run = prm(8u);
+        snapshot_inv = 1.0 / f32(snapshot_stride);
+    }
+    let lists = prm(4u);
+    let prims = prm(1u) / 4u;
+    let setups = prm(11u) / 4u;
+    // the frame and the depth buffer are the same for every shape of a batch (its key, draw in gpu.cpp) and do not share memory (light_batch)
+    let fl = addr(fmt_at(prm(2u) + 30u), u32(x), u32(y));
+    let zl = addr(fmt_at(prm(2u) + 35u), u32(x), u32(y));
+    let frame_at = fl.word * SCALE * SCALE + k;
+    let depth_at = zl.word * SCALE * SCALE + k;
+    var frame_was = 0u;
+    if (!L_ADD) {
+        frame_was = atomicLoad(&vram[frame_at]);
+    }
+    let depth_was = (atomicLoad(&vram[depth_at]) >> zl.shift) & zl.mask;
+    var frame = frame_was;
+    var depth = depth_was;
+    for (var h = first; h < last; h = h + 1u) {
+        let p = uni(prims + ((data[lists + (h >> 1u)] >> ((h & 1u) * 16u)) & 0xFFFFu) * (PRIM_WORDS / 4u));
+        let r0 = data4[p];
+        if (x < i32(r0.z & 0xFFFFu) || y < i32(r0.z >> 16u) || x > i32(r0.w & 0xFFFFu) || y > i32(r0.w >> 16u)) {
+            continue;
+        }
+        let r1 = bitcast<vec4<f32>>(data4[p + 1u]);   // x0 y0 x1 y1 (a sprite: x y width height)
+        let r2 = data4[p + 2u];                       // x2 y2 1/area fog
+        let r6 = data4[p + 6u];                       // depth, its steps, the edges that count (and the cell)
+        let sprite = L_SPRITE && (r0.y & 0xFFu) != 0u;
+        let rect = L_RECT && (r0.y & LIGHT_RECT) != 0u;
+        let copy = L_COPY && (r0.y & 0x100u) != 0u;
+        let x2 = bitcast<f32>(r2.x);
+        let y2 = bitcast<f32>(r2.y);
+        let inv = bitcast<f32>(r2.z);
+        var w0 = 0.0;
+        var w1 = 0.0;
+        var k0 = 0.0;   // (the first two weights before the division by the area)
+        var k1 = 0.0;
+        var ux = 0.0;   // (a sprite's sample)
+        var uy = 0.0;
+        if (sprite) {   // (shade_at, a sprite that is not 2D art: covered as on the console, read at the sample's own place within it)
+            let ex = r1.x + r1.z;
+            let ey = r1.y + r1.w;
+            if (cx < min(r1.x, ex) || cx >= max(r1.x, ex) || cy < min(r1.y, ey) || cy >= max(r1.y, ey)) {
+                continue;
+            }
+            let centre = 0.5 / f32(SCALE) - 0.5;
+            ux = px + centre;
+            uy = py + centre;
+            if (!copy) {
+                let ax = ceil(min(r1.x, ex));
+                let ay = ceil(min(r1.y, ey));
+                ux = clamp(ux, ax, max(ax, ceil(max(r1.x, ex)) - 1.0));
+                uy = clamp(uy, ay, max(ay, ceil(max(r1.y, ey)) - 1.0));
+            }
+            if (r1.z != 0.0) {
+                w0 = (ux - r1.x) / r1.z;
+            }
+            if (r1.w != 0.0) {
+                w1 = (uy - r1.y) / r1.w;
+            }
+        } else if (rect) {   // (shade_at: the console pixel's centre decides on the rectangle's own edges, the sample on the diagonal)
+            let lo = vec2<f32>(min(r1.x, min(r1.z, x2)), min(r1.y, min(r1.w, y2)));
+            let hi = vec2<f32>(max(r1.x, max(r1.z, x2)), max(r1.y, max(r1.w, y2)));
+            if (cx < lo.x || cx >= hi.x || cy < lo.y || cy >= hi.y) {
+                continue;
+            }
+            let inside = px >= lo.x && px < hi.x && py >= lo.y && py < hi.y;
+            var qx = select(cx, px, inside);
+            var qy = select(cy, py, inside);
+            let e0 = cross2(r1.z - qx, y2 - qy, x2 - qx, r1.w - qy) * inv;
+            let e1 = cross2(x2 - qx, r1.y - qy, r1.x - qx, y2 - qy) * inv;
+            let e2 = cross2(r1.x - qx, r1.w - qy, r1.z - qx, r1.y - qy) * inv;
+            if (!(r1.z == x2 || r1.w == y2 || edge_in(e0, r6.w & 1u)) || !(x2 == r1.x || y2 == r1.y || edge_in(e1, r6.w & 2u)) ||
+                !(r1.x == r1.z || r1.y == r1.w || edge_in(e2, r6.w & 4u))) {
+                continue;
+            }
+            if (EDGE_CLAMP && !copy) {
+                let ax = ceil(lo.x);
+                let ay = ceil(lo.y);
+                qx = clamp(qx, ax, max(ax, ceil(hi.x) - 1.0));
+                qy = clamp(qy, ay, max(ay, ceil(hi.y) - 1.0));
+            }
+            k0 = cross2(r1.z - qx, y2 - qy, x2 - qx, r1.w - qy);
+            k1 = cross2(x2 - qx, r1.y - qy, r1.x - qx, y2 - qy);
+            w0 = k0 * inv;
+            w1 = k1 * inv;
+        } else {
+            k0 = cross2(r1.z - px, y2 - py, x2 - px, r1.w - py);
+            k1 = cross2(x2 - px, r1.y - py, r1.x - px, y2 - py);
+            w0 = k0 * inv;
+            w1 = k1 * inv;
+            let e2 = cross2(r1.x - px, r1.w - py, r1.z - px, r1.y - py) * inv;
+            if (!edge_in(w0, r6.w & 1u) || !edge_in(w1, r6.w & 2u) || !edge_in(e2, r6.w & 4u)) {
+                continue;
+            }
+        }
+        let s = setups + r0.x * 3u;
+        let s0 = data4[s];   // flags, modes, frame mask, highest depth
+        let flags = s0.x;
+        let modes = s0.y;
+        let w2 = third_weight(w0, w1, k0, k1, inv);
+        // the depth first: it is in a register, and the shape's other words are read only for what shows
+        var z = r6.x;
+        if (!sprite) {
+            z = z_from(r6.x, sum2(bitcast<f32>(r6.y), bitcast<f32>(r6.z), w1, w2));
+        }
+        z = min(z, s0.w);
+        let zte = (flags & F_ZTE) != 0u;
+        if (zte) {
+            let ztst = (modes >> 8u) & 3u;
+            let old = depth & s0.w;
+            if ((ztst == 2u && z < old) || (ztst == 3u && z <= old)) {
+                continue;
+            }
+        }
+        let s1 = data4[s + 1u];   // size | alpha reference << 16 | FIX << 24, clamp u, clamp v, decoded texture
+        let r3 = data4[p + 3u];   // three colours, s0
+        var c: vec4<f32>;
+        if (sprite) {
+            c = bytes4(r3.y);
+        } else {
+            c = bary4(bytes4(r3.x), bytes4(r3.y), bytes4(r3.z), w1, w2);
+        }
+        var r = i32(c.x);
+        var g = i32(c.y);
+        var b = i32(c.z);
+        var a = i32(c.w);
+        if (L_TEX && (flags & F_TME) != 0u) {
+            let r4 = bitcast<vec4<f32>>(data4[p + 4u]);   // t0 q0 s1 t1
+            let r5 = bitcast<vec4<f32>>(data4[p + 5u]);   // q1 s2 t2 q2
+            let t0 = vec3<f32>(bitcast<f32>(r3.w), r4.x, r4.y);
+            let t1 = vec3<f32>(r4.z, r4.w, r5.x);
+            let t2 = r5.yzw;
+            var t: vec3<f32>;
+            if (sprite) {
+                t = vec3<f32>(lerp1(t0.x, t1.x, w0), lerp1(t0.y, t1.y, w1), t1.z);
+                if (L_COPY && SELF_SHIFT_FINE && (r0.y & 0x400u) != 0u) {   // (shade_at: the frame blended with itself moved by a few pixels)
+                    t.x = min(px + (t.x / 16.0 - ux) / f32(SCALE), max(r1.x, r1.x + r1.z) - 1.0 / f32(SCALE)) * 16.0;
+                    t.y = min(py + (t.y / 16.0 - uy) / f32(SCALE), max(r1.y, r1.y + r1.w) - 1.0 / f32(SCALE)) * 16.0;
+                }
+            } else {
+                t = weighted4(vec4<f32>(t0, 0.0), vec4<f32>(t1, 0.0), vec4<f32>(t2, 0.0), w0, w1, w2).xyz;
+            }
+            let size = vec2<f32>(f32(1u << (s1.x & 0xFFu)), f32(1u << ((s1.x >> 8u) & 0xFFu)));
+            var u: f32;
+            var v: f32;
+            var taps = 1u;
+            let point = L_NEAR && (flags & F_BILINEAR) == 0u;
+            var dx = vec2<f32>(0.0);
+            var dy = vec2<f32>(0.0);
+            if ((flags & F_FST) != 0u) {
+                u = t.x / 16.0;
+                v = t.y / 16.0;
+            } else {
+                var q = t.z;
+                if (q == 0.0) {
+                    q = 1.0;
+                }
+                let nu = t.x / q;
+                let nv = t.y / q;
+                u = nu * size.x;
+                v = nv * size.y;
+                if (L_MIN && MIN_FILTER && !sprite && !rect && !copy && !point && !(L_CELL && (r0.y & LIGHT_CELL) != 0u)) {   // (shade_at: the texture's change from one sample to the next)
+                    let dw0 = vec2<f32>(r1.w - y2, x2 - r1.z) * inv;
+                    let dw1 = vec2<f32>(y2 - r1.y, r1.x - x2) * inv;
+                    let dw2 = -dw0 - dw1;
+                    let dsx = t0 * dw0.x + t1 * dw1.x + t2 * dw2.x;
+                    let dsy = t0 * dw0.y + t1 * dw1.y + t2 * dw2.y;
+                    let part = size / (q * q * f32(SCALE));
+                    dx = (dsx.xy * q - t.xy * dsx.z) * part;
+                    dy = (dsy.xy * q - t.xy * dsy.z) * part;
+                    if (max(max(abs(dx.x), abs(dx.y)), max(abs(dy.x), abs(dy.y))) > 1.0) {
+                        taps = 4u;
+                    }
+                }
+            }
+            if (L_CELL && (r0.y & LIGHT_CELL) != 0u) {   // (sample: a cell's reads stay on its texels)
+                let lo = vec2<f32>(f32((r6.w >> 4u) & 127u), f32((r6.w >> 11u) & 127u)) * 16.0;
+                let hi = vec2<f32>(f32((r6.w >> 18u) & 127u), f32(r6.w >> 25u)) * 16.0;
+                let first_ = select(0.5, 0.0, point);
+                let last_ = select(0.5, 0.004, point);
+                u = clamp(u, lo.x + first_, hi.x - last_);
+                v = clamp(v, lo.y + first_, hi.y - last_);
+            }
+            let raw = L_RAW && s1.w == 0xFFFFFFFFu;
+            var s2 = vec4<u32>(0u);
+            if (copy || raw) {
+                s2 = data4[s + 2u];
+            }
+            var texel = 0u;
+            if (copy) {
+                texel = light_copy(u, v, modes, s1.x, s1.y, s1.z, s2, k, (r0.y & LIGHT_NEAREST) != 0u);
+            } else if (!L_MIN || taps == 1u) {
+                texel = light_texel(u, v, modes, s1, s2, k, point, raw);
+            } else {
+                var acc = vec3<f32>(0.0);
+                for (var j = 0u; j < 4u; j = j + 1u) {
+                    let o = dx * select(-0.25, 0.25, (j & 1u) != 0u) + dy * select(-0.25, 0.25, (j & 2u) != 0u);
+                    let one = light_texel(u + o.x, v + o.y, modes, s1, s2, k, false, raw);
+                    acc = acc + unpack4(one).xyz;
+                    if (j == 0u) {
+                        texel = one;
+                    }
+                }
+                let m = vec3<u32>(clamp(acc / 4.0 + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(255.0)));
+                texel = m.x | (m.y << 8u) | (m.z << 16u) | (texel & 0xFF000000u);
+            }
+            let tc = vec4<i32>(i32(texel & 0xFFu), i32((texel >> 8u) & 0xFFu), i32((texel >> 16u) & 0xFFu), i32(texel >> 24u));
+            if ((modes & 0x300000u) == 0u) {
+                r = clamp255((tc.x * r) >> 7u);
+                g = clamp255((tc.y * g) >> 7u);
+                b = clamp255((tc.z * b) >> 7u);
+                if ((flags & F_TCC) != 0u) {
+                    a = clamp255((tc.w * a) >> 7u);
+                }
+            } else {   // (decal)
+                r = tc.x;
+                g = tc.y;
+                b = tc.z;
+                if ((flags & F_TCC) != 0u) {
+                    a = tc.w;
+                }
+            }
+        }
+        if (L_FOG && (flags & F_FGE) != 0u) {
+            var f = f32((r2.w >> 8u) & 0xFFu);
+            if (!sprite) {
+                f = bary1(f32(r2.w & 0xFFu), f, f32((r2.w >> 16u) & 0xFFu), w1, w2);
+            }
+            let fog = i32(f);
+            let colour = data4[s + 2u].x;
+            r = (fog * r + (255 - fog) * i32(colour & 0xFFu)) >> 8u;
+            g = (fog * g + (255 - fog) * i32((colour >> 8u) & 0xFFu)) >> 8u;
+            b = (fog * b + (255 - fog) * i32((colour >> 16u) & 0xFFu)) >> 8u;
+        }
+        // the tests and the mixing, as plot does them
+        var write_fb = true;
+        var write_z = zte && (flags & F_ZMSK) == 0u;
+        var keep = s0.z | ~fl.mask;
+        let aref = (s1.x >> 16u) & 0xFFu;
+        if ((flags & F_ATE) != 0u) {
+            let av = u32(a);
+            var ok = false;
+            switch modes & 7u {
+                case 0u {
+                    ok = false;
+                }
+                case 1u {
+                    ok = true;
+                }
+                case 2u {
+                    ok = av < aref;
+                }
+                case 3u {
+                    ok = av <= aref;
+                }
+                case 4u {
+                    ok = av == aref;
+                }
+                case 5u {
+                    ok = av >= aref;
+                }
+                case 6u {
+                    ok = av > aref;
+                }
+                default {
+                    ok = av != aref;
+                }
+            }
+            if (!ok) {
+                let fail = (modes >> 4u) & 3u;
+                if (fail == 0u) {
+                    continue;
+                }
+                write_fb = fail != 2u;
+                write_z = write_z && fail == 2u;
+                if (fail == 3u) {
+                    keep = keep | 0xFF000000u;
+                }
+            }
+            if (SOFT_EDGE_Z > 0u && write_z && (flags & F_ABE) != 0u && a < i32(SOFT_EDGE_Z) && aref <= 0x10u && (modes & 6u) == 6u && ((modes >> 12u) & 0xFFu) == 0x44u) {
+                write_z = false;
+            }
+        }
+        if (L_ADD) {
+            if (write_fb) {
+                add_sum = add_sum + ((vec3<i32>(r, g, b) * select(i32(s1.x >> 24u), a, ((modes >> 16u) & 3u) == 0u)) >> vec3<u32>(7u));
+            }
+            continue;
+        }
+        if (write_fb) {
+            if ((flags & F_ABE) != 0u) {
+                let cs = vec3<i32>(r, g, b);
+                let cd = vec3<i32>(i32(frame & 0xFFu), i32((frame >> 8u) & 0xFFu), i32((frame >> 16u) & 0xFFu));
+                let ma = (modes >> 12u) & 3u;
+                let mb = (modes >> 14u) & 3u;
+                let mc = (modes >> 16u) & 3u;
+                let md = (modes >> 18u) & 3u;
+                var f = i32(s1.x >> 24u);
+                if (mc == 0u) {
+                    f = a;
+                } else if (mc == 1u) {
+                    f = select(i32(frame >> 24u), 0x80, fl.mask != 0xFFFFFFFFu);
+                }
+                let va = select(select(vec3<i32>(0), cd, ma == 1u), cs, ma == 0u);
+                let vb = select(select(vec3<i32>(0), cd, mb == 1u), cs, mb == 0u);
+                let vd = select(select(vec3<i32>(0), cd, md == 1u), cs, md == 0u);
+                let o = clamp((((va - vb) * f) >> vec3<u32>(7u)) + vd, vec3<i32>(0), vec3<i32>(255));
+                r = o.x;
+                g = o.y;
+                b = o.z;
+            }
+            frame = ((u32(r) | (u32(g) << 8u) | (u32(b) << 16u) | (u32(a & 0xFF) << 24u)) & ~keep) | (frame & keep);
+        }
+        if (write_z) {
+            depth = z & zl.mask;
+        }
+    }
+    if (L_ADD) {
+        add_end(fl, k);
+        return;
+    }
+    if (frame != frame_was) {
+        atomicStore(&vram[frame_at], frame);
+    }
+    let flip = depth ^ depth_was;
+    if (flip != 0u) {
+        atomicXor(&vram[depth_at], flip << zl.shift);
     }
 }

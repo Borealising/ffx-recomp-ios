@@ -78,6 +78,7 @@ else()
         runtime/src/hw.cpp
         runtime/src/cop.cpp
         runtime/src/disc.cpp
+        runtime/src/voices.cpp
         runtime/src/disc_folder.cpp
         runtime/src/disc_bundle.cpp
         runtime/src/dmac.cpp
@@ -202,6 +203,13 @@ if(NOT EMSCRIPTEN)
     target_link_libraries(ps2savetest PRIVATE ps2runtime)
     if(WIN32)
         target_link_libraries(ps2savetest PRIVATE synchronization)
+    endif()
+    # a memory card shared by a game's discs of several regions, no game needed: ninja ps2savenamestest
+    add_executable(ps2savenamestest EXCLUDE_FROM_ALL tests/save_names.cpp)
+    target_include_directories(ps2savenamestest PRIVATE runtime/src)
+    target_link_libraries(ps2savenamestest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2savenamestest PRIVATE synchronization)
     endif()
     # which graphics chips get the draw program without wgpu's run-time checks by default (no game, no graphics): ninja ps2trustedtest
     add_executable(ps2trustedtest EXCLUDE_FROM_ALL tests/trusted_shader.cpp)

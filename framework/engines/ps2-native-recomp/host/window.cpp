@@ -61,14 +61,21 @@
 #ifdef PS2_GPU
 #include "../runtime/src/gs/gpu/overlay.hpp"  // the quick menu's panel in the WebGPU present pass
 #include <atomic>
-namespace ps2::gs::gpu::mid { extern std::atomic<bool> g_gave_up; }
+namespace ps2::gs::gpu::mid { extern std::atomic<bool> g_gave_up; std::uint64_t left_out(); }
+namespace ps2::gs::gpu { bool card_is_slow(); bool programs_building(); int scale_ahead(); }
 namespace ps2::gs::gpu { void mid_rate(int hz); extern std::atomic<bool> g_world_refused; }
 
 namespace ps2::gs::gpu {
 void set_detail(bool on);   // gs/gpu/gpu.cpp: the detail look (tests, F7)
+void set_letters(int pick); // ... the letters drawn again: 0 not shown, 1 shown, 2 in their other design
+bool letters_loaded();      // ... whether they are there to be shown
+void set_mods(bool shown);  // the pictures of the mods the game was started with (PS2_MODS), shown or not
+std::uint32_t mods_loaded(); // ... how many mods have pictures
 void adapter_ids(std::uint32_t &vendor, std::uint32_t &device);   // the chosen card's PCI ids (0 when unknown)
 std::string adapter_name();                                        // and its name
 void note_emulation_wait(double ms);                               // each vblank: how long the game waited for the drawing thread
+void waits_ms(double (&out)[6]);                                   // who waited for whom since the start (the log's speed lines)
+std::uint64_t let_go();                                            // the pictures shown again that did not wait for their turn: this PC draws slowly
 }
 namespace ps2::iop::kernel {   // iop/cdvdfsv.cpp: the film being streamed from the disc, and its skip
 bool film_streaming();
@@ -181,7 +188,7 @@ std::string trf(const char *en, const char *pt, const std::string &a, const std:
 }
 std::string notice_text(const std::string &en) {
     if (keymap::language() == 0) return en;
-    if (!keymap::portuguese()) {   // French, Spanish, German: the start of the notice from the table
+    if (!keymap::portuguese()) {   // French, Spanish, German, Italian, Japanese: the start of the notice from the table
         static const char *const kStarts[] = {"Saved (F5)", "Loaded (F8)", "No quick save yet. Press F5 to make one.", "Problem noted (F9), thank you",
                                               "Could not save (F5)", "Could not load the quick save; the game goes on where it was"};
         for (const char *a : kStarts)
@@ -236,6 +243,8 @@ bool g_beep_on = true;
 // drawing the last picture with the panel over it. The game's controller ports get nothing while it is open, and after it a port gets
 // nothing until its buttons are all let go (the Enter or Cross that chose "Resume" must not reach the game).
 quickmenu::Menu g_menu;
+std::atomic<int> g_menu_steps{0};        // under the open menu: the vblanks the game still goes on for, to make its picture in a new shape (cycle_shape, menu_step)
+std::atomic<bool> g_menu_quiet{false};   // ... without a sound
 std::atomic<bool> g_menu_hold{false};
 std::string g_key_note;  // the keys page's message line: what the last change did
 
@@ -243,9 +252,11 @@ std::string g_key_note;  // the keys page's message line: what the last change d
 // the launcher): a file of the game's (PS2_GAME_OPTIONS, the launchers set it), one option a line, the same as the launchers show:
 //   cheat <name> <keys.ini name> | <English> | <Portuguese> [| <note in English> | <note in Portuguese>]   a Cheat (system.cpp cheats::)
 //   flag <n> <keys.ini name> | <English> | <Portuguese> [| ...]                                           host flag n (patches .toggles)
-// Switched at once (ps2::set_cheat, ps2::set_host_flag) and written to keys.ini under its name, which the launchers read.
+//   bonus <keys.ini name> | ...   the voices of this disc in the scenes the other one does not have (voices.cpp); it waits, dimmed, while the lines are this disc's
+// Switched at once (ps2::set_cheat, ps2::set_host_flag) and written to keys.ini under its name, which the launchers read. After the keys.ini name: R3, that button alone switches it too, while playing (button_option); normal, a cheat that leaves the achievements as they are (cheats.txt says it too).
 struct GameOption {
-    bool cheat = false;
+    bool cheat = false, voices = false, bonus = false;   // (voices: the spoken lines of another edition's disc, voices.cpp; bonus: this one's where that one has none)
+    bool r3 = false, casual = false;      // R3 alone switches it; on, it makes the achievements of the run casual
     int flag = 0;
     std::string name, key, en, pt, note_en, note_pt;
 };
@@ -283,12 +294,17 @@ void load_game_options() {
             if (bar == std::string::npos) break;
             a = bar + 1;
         }
-        char kind[16] = {}, first[64] = {}, second[64] = {};
-        const int got = std::sscanf(parts[0].c_str(), "%15s %63s %63s", kind, first, second);
+        char kind[16] = {}, first[64] = {}, second[64] = {}, more[2][16] = {};
+        const int got = std::sscanf(parts[0].c_str(), "%15s %63s %63s %15s %15s", kind, first, second, more[0], more[1]);
         GameOption o;
+        o.casual = std::string(kind) == "cheat";
+        for (const std::string word : more) o.r3 = o.r3 || word == "R3", o.casual = o.casual && word != "normal";
         if (got >= 3 && std::string(kind) == "cheat") o.cheat = true, o.name = first, o.key = second;
         else if (got >= 3 && std::string(kind) == "flag") o.flag = std::atoi(first), o.key = second;
-        if ((!o.cheat && (o.flag < 1 || o.flag > 3)) || parts.size() < 3) {
+        else if (got >= 2 && std::string(kind) == "voices") o.voices = true, o.key = first;
+        else if (got >= 2 && std::string(kind) == "bonus") o.bonus = true, o.key = first;
+        if ((o.voices || o.bonus) && !ps2::voices::offered()) continue;   // (no disc to take them from)
+        if ((!o.cheat && !o.voices && !o.bonus && (o.flag < 1 || o.flag > 3)) || parts.size() < 3) {
             std::fprintf(stderr, "[options] line not understood: %s\n", line.c_str());
             continue;
         }
@@ -299,7 +315,7 @@ void load_game_options() {
     }
     std::fprintf(stderr, "[options] %zu game options for the quick menu (%s)\n", g_options_list.size(), path.c_str());
 }
-bool option_on(const GameOption &o) { return o.cheat ? ps2::cheat_on(o.name) : ps2::host_flag(o.flag); }
+bool option_on(const GameOption &o) { return o.voices ? ps2::voices::on() : o.bonus ? ps2::voices::bonus() : o.cheat ? ps2::cheat_on(o.name) : ps2::host_flag(o.flag); }
 bool films_skip() {
     for (const GameOption &o : g_options_list)
         if (o.key == "film_skip") return option_on(o);
@@ -329,29 +345,36 @@ int auto_scale(int *lines = nullptr) {
 // The resolution "auto" learns (2026-12-20: a laptop with a GTX 1050 and a 1080p screen got 3x from auto and the game could hardly run):
 // when the graphics chip cannot keep up, auto goes one step down while the game runs and keeps that as its highest from then on, in
 // auto_resolution.txt beside keys.ini ("max 2"). A resolution picked by hand and Default settings forget it. (auto_lower, in show_speed)
+// "room 3" in the same file (27/12, room_second): it kept its speed, but the heavy moments did not, a spell or a change of camera. The resolution goes a step down and nothing else: the preset stays (pc_preset).
 std::filesystem::path auto_cap_path() { return ps2::os::path(g_keys_path).parent_path() / "auto_resolution.txt"; }
-int auto_cap() {
+int auto_learnt(const char *what) {
     int cap = 4;
+    const std::size_t n = std::strlen(what);
     if (std::FILE *f = ps2::os::open(auto_cap_path().string(), "rb")) {
-        char line[64] = {};
+        char line[128] = {};
         while (std::fgets(line, sizeof line, f))
-            if (std::strncmp(line, "max", 3) == 0) cap = std::clamp(std::atoi(line + 3), 1, 4);
+            if (std::strncmp(line, what, n) == 0 && line[n] == ' ') cap = std::clamp(std::atoi(line + n), 1, 4);
         std::fclose(f);
     }
     return cap;
 }
-void auto_cap_set(int cap) {
-    if (cap >= 4) {
+int auto_cap() { return auto_learnt("max"); }
+void auto_learn(int cap, int room) {
+    if (cap >= 4 && room >= 4) {
         std::error_code ec;
         std::filesystem::remove(auto_cap_path(), ec);
         return;
     }
     if (std::FILE *f = ps2::os::open(auto_cap_path().string(), "wb")) {
-        std::fprintf(f, "# The highest resolution \"auto\" uses on this PC: lowered by the game when the graphics chip could not keep up.\n"
-                        "# Delete this file (or pick a resolution in the game's menu) to let auto choose by the screen again.\nmax %d\n", cap);
+        std::fprintf(f, "# The highest resolution \"auto\" uses on this PC: lowered by the game when the graphics chip could not keep up (max), or had no room left for the heavy moments (room).\n"
+                        "# Delete this file (or pick a resolution in the game's menu) to let auto choose by the screen again.\n");
+        if (cap < 4) std::fprintf(f, "max %d\n", cap);
+        if (room < 4) std::fprintf(f, "room %d\n", room);
         std::fclose(f);
     }
 }
+void auto_cap_set(int cap) { auto_learn(cap, cap >= 4 ? 4 : auto_learnt("room")); }   // (4: picked by hand, all of it is forgotten)
+int room_scale() { return std::min(ps2::gs::gpu::card_is_slow() ? 3 : 4, auto_learnt("room")); }   // what leaves this card room for the heavy moments (gpu.cpp chip_ready measures it)
 // The filter of upscaled 2D art (PS2_SHARP_2D: 0 soft, 1 sharp, 2 sharpest), the same way: this run's and keys.ini's for the next start.
 int g_sharp_now = 1, g_sharp_next = 1;
 bool g_sharp_locked = false;
@@ -372,6 +395,7 @@ Uint32 g_note_until = 0;
 // show_speed keeps the numbers; menu_paint lays the box over the picture when neither the menu nor a note is shown.
 bool g_fps_on = false;
 bool g_vram_on = false;
+bool g_vsync_on = true;   // V-Sync (keys.ini "vsync", the quick menu's V-Sync): whole pictures only
 bool g_vram_refresh = false;   // Show VRAM was just switched on: the line is read at the next look, not a second later   // the video memory line in the corner (keys.ini "vram", the quick menu's Show VRAM; apart from the FPS box since 21/12)
 bool key_is_bound(int scancode);   // a game button has this key (keys.ini): it does not also switch the FPS box
 constexpr int kFtFrames = 120;
@@ -382,8 +406,8 @@ std::string g_vram_text;   // the line under the FPS box, read once a second whi
 bool g_overlay_on = false;  // g_menu_picture is laid over the game's picture (the menu, or the note)
 // "Compiling effects 120/563" in the bottom right corner while the launcher's "Skip and play" compiles the programs of the disc beside the
 // game (PS2_PRE_PROGRESS: the file that process writes, "<done> <total>"; gone, finished or not written for 2 minutes: nothing shown)
-std::string g_compile_text;
-void read_compile_progress();
+std::string g_compile_text;   // (or that another resolution is being prepared: scale_ahead)
+void read_compile_progress(bool now = false);
 std::uint64_t g_script_extra = 0;  // the pad script's clock goes on while the menu is open (the game's frames stand still)
 
 void refresh_title() {
@@ -547,6 +571,18 @@ void close_pad(SDL_JoystickID id) {
 // any other kind is Xbox. Picked again when a controller is plugged in or out, and when the player goes from one to the other.
 int g_icons_choice = -1;  // -1 auto, 0 PlayStation, 1 Xbox, 2 Nintendo, 3 the keyboard
 bool g_nintendo_layout = true;  // keys.ini nintendo_layout: with a Nintendo controller A, at the right, confirms (off: the button at the bottom)
+// PS2_CONFIRM=circle: a game where the circle, at the right, confirms (a Japanese one): a Nintendo controller has it right by its places alone, and there is nothing to choose
+bool circle_confirms() {
+    static const bool circle = ps2::os::env("PS2_CONFIRM") == "circle";
+    return circle;
+}
+// ... and there the keys that confirm (keys.ini "cross") press the circle, those that cancel (keys.ini "circle") the cross: Enter confirms with any disc
+int confirm_action(bool confirms) { return confirms != circle_confirms() ? keymap::Cross : keymap::Circle; }   // the line of the keys that press the cross (true), the circle (false)
+// A 50 Hz game made to run at 60 (the whole of it faster). PS2_DISC_HZ=60: it is a 60 Hz game, and goes at its own pace
+bool sped_up() {
+    static const bool own = ps2::os::env("PS2_DISC_HZ") == "60";
+    return !own && ps2::refresh_rate() > 55;
+}
 const char *icons_name(int layout) { return layout == 4 ? "Keyboard" : layout >= 2 ? "Nintendo" : layout ? "Xbox" : "PlayStation"; }
 bool nintendo_pad(SDL_GameController *pad) {
     const SDL_GameControllerType type = pad ? SDL_GameControllerGetType(pad) : SDL_CONTROLLER_TYPE_UNKNOWN;
@@ -590,7 +626,7 @@ SDL_GameControllerButton face_button(SDL_GameController *pad, SDL_GameController
 // The keyboard's keys, drawn the first time they are needed and again when the player gives a button another key (or the keyboard another layout)
 void draw_key_icons() {
 #ifdef PS2_GPU
-    static constexpr int kOf[14] = {keymap::Triangle, keymap::Cross, keymap::Circle, keymap::Square, keymap::L1, keymap::L2, keymap::R1, keymap::R2, keymap::Select, keymap::Start,
+    static const int kOf[14] = {keymap::Triangle, confirm_action(true), confirm_action(false), keymap::Square, keymap::L1, keymap::L2, keymap::R1, keymap::R2, keymap::Select, keymap::Start,
                                     keymap::DpadUp, keymap::DpadDown, keymap::DpadLeft, keymap::DpadRight};
     static std::array<std::string, 14> drawn = {"?"};
     std::array<std::string, 14> labels;
@@ -803,19 +839,32 @@ void remember_keys_time() {
 }
 
 // Reads keys.ini; writes it with the defaults when it is missing. A line that cannot be read is logged and ignored.
-// The picture shape (F3, and the quick menu): 0 the console's 4:3, 1 16:9, 2 the whole window. It lives in ps2::g_options (widescreen,
+// The picture shape (F3, and the quick menu): 0 the console's 4:3, 1 16:9, 2 the whole window, 3 16:10. It lives in ps2::g_options (widescreen, wide_10,
 // stretch), which the WebGPU present pass and the SDL renderer read; keys.ini keeps it ('shape = ...'). --widescreen starts at 16:9.
-int current_shape() { return ps2::g_options.stretch ? 2 : ps2::g_options.widescreen ? (ps2::g_options.wide_bars ? 3 : 1) : 0; }
+// 16:9 and 16:10 are pictures drawn wider: the game's switched instructions and its rules (system.cpp WideRules, gs.cpp wide_hud; the launcher names the rules in
+// PS2_WIDE_RULES). A game without them is stretched to it, so a new player of such a game starts with the whole window, as before.
+// A new player gets the one that leaves the smaller bars: 16:10 on a screen that is not as wide as 16:9 (many laptops), and always on a Steam Deck.
+int default_shape() {
+    if (ps2::os::env("PS2_GPU_DECK") == "1" && std::getenv("PS2_WIDE_RULES")) return 3;
+    static const int shape = [] {
+        if (!std::getenv("PS2_WIDE_RULES")) return 2;
+        SDL_DisplayMode screen{};
+        return SDL_GetDesktopDisplayMode(0, &screen) == 0 && screen.h > 0 && screen.w * 100 < screen.h * 169 ? 3 : 1;
+    }();
+    return shape;
+}
+int current_shape() { return ps2::g_options.stretch ? 2 : ps2::g_options.widescreen ? (ps2::g_options.wide_10 ? 3 : 1) : 0; }
 
 // The SDL renderer's shape for a picture `w` pixels wide (the WebGPU present pass works it out itself, picture_aspect in gpu.cpp).
 void set_logical_size(std::uint32_t w) {
     if (!g_renderer || !w) return;
     if (ps2::g_options.stretch) SDL_RenderSetLogicalSize(g_renderer, 0, 0);  // no logical size: the picture fills the window
-    else SDL_RenderSetLogicalSize(g_renderer, static_cast<int>(w), static_cast<int>(w) * (ps2::g_options.widescreen ? 9 : 3) / (ps2::g_options.widescreen ? 16 : 4));
+    else SDL_RenderSetLogicalSize(g_renderer, static_cast<int>(w), static_cast<int>(w) * (ps2::g_options.widescreen ? ps2::g_options.wide_10 ? 10 : 9 : 12) / 16);
 }
 
 void apply_shape(int shape) {
-    ps2::g_options.widescreen = shape == 1;
+    ps2::g_options.wide_10 = shape == 3;
+    ps2::g_options.widescreen = shape == 1 || shape == 3;
     ps2::g_options.wide_bars = false;
     ps2::g_options.stretch = shape == 2;
     set_logical_size(g_tex_w);
@@ -845,7 +894,7 @@ void load_keys() {
     g_keys = config;
     if (config.language >= 0) keymap::set_language(config.language);  // the quick menu's flags (or the launcher) wrote it
     g_icons_choice = config.icons;
-    g_nintendo_layout = config.nintendo != 0;
+    g_nintendo_layout = config.nintendo != 0 && !circle_confirms();
     apply_icons();
     if (!g_look_forced && config.look >= 0) g_look = config.look;
     g_keys.look = g_look;
@@ -857,7 +906,7 @@ void load_keys() {
     g_keys.volume = g_volume;
     g_keys.speed = config.speed;   // the speed at the start: applied in run_window, when the graphics are up
     if (config.shape >= 0) apply_shape(config.shape);
-    else if (!ps2::g_options.widescreen) apply_shape(2);  // the default: stretch (what 1.0.7 called 16:9)
+    else if (!ps2::g_options.widescreen) apply_shape(default_shape());
     g_keys.shape = current_shape();
     ps2::set_video_options(video_options_now());
     remember_keys_time();
@@ -1068,7 +1117,7 @@ void read_keyboard(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, s
         int action;
         std::uint16_t mask;
     } kButtons[] = {
-        {keymap::Cross, kCross}, {keymap::Circle, kCircle}, {keymap::Square, kSquare}, {keymap::Triangle, kTriangle},
+        {confirm_action(true), kCross}, {confirm_action(false), kCircle}, {keymap::Square, kSquare}, {keymap::Triangle, kTriangle},
         {keymap::L1, kL1},       {keymap::R1, kR1},         {keymap::L2, kL2},         {keymap::R2, kR2},
         {keymap::L3, kL3},       {keymap::R3, kR3},         {keymap::Start, kStart},   {keymap::Select, kSelect},
     };
@@ -1111,12 +1160,14 @@ bool g_menu_pad = false;
 // skipped half way: 5.6 s of waiting). PS2_FILM_FAST=0 leaves it at the normal speed.
 std::atomic<std::uint64_t> g_skip_fast_until{0};   // (pace() reads it on the emulation thread)
 std::uint32_t g_skip_fast_serial = 0;               // the film that was skipped: another one starting ends the hurry
+std::uint64_t g_skip_fast_from = 0;                 // the frame it began at: a state from before it was loaded, and the frames to count to are of a game that is gone
 constexpr std::uint64_t kSkipFastMax = 60000;   // 20 min of the game's time: the longest film (the ending, 14 min) whole; Zanarkand's film skipped at 318 of 3958 left 7280 frames (2.4 min) and a cap of 1500 left the screen still for 2 minutes
 void skip_fast_start() {
     static const bool off = ps2::os::env("PS2_FILM_FAST") == "0";
     const std::uint64_t until = ps2::iop::kernel::film_skip_until();
     if (off || !until || g_speed.load() > 1) return;
-    g_skip_fast_until = std::min(until, ps2::frames_run() + kSkipFastMax);
+    g_skip_fast_from = ps2::frames_run();
+    g_skip_fast_until = std::min(until, g_skip_fast_from + kSkipFastMax);
     g_skip_fast_serial = ps2::iop::kernel::film_serial();
     g_speed = 4;
     ps2::gs::gpu::set_fast(true);
@@ -1133,11 +1184,12 @@ void skip_fast_end(const char *what) {
     std::fprintf(stderr, "[%s] normal speed again (frame %llu, %.2f s)\n", what, static_cast<unsigned long long>(ps2::frames_run()), SDL_GetTicks() / 1000.0);
 }
 void skip_fast_tick() {
-    if (!g_skip_fast_until || (ps2::frames_run() < g_skip_fast_until && ps2::iop::kernel::film_serial() == g_skip_fast_serial)) return;
+    const std::uint64_t f = ps2::frames_run();
+    if (!g_skip_fast_until || (f < g_skip_fast_until && f >= g_skip_fast_from && ps2::iop::kernel::film_serial() == g_skip_fast_serial)) return;
     skip_fast_end("film");
 }
 // The same skip closes a tutorial (outside battles, after the game's start; ps2::tutorial_session, the game's film file): the second
-// press, on any of its pages, makes the program press Cross for the player, once for each page, until the tutorial is over, with the
+// press, on any of its pages, makes the program press Cross (the button that confirms) for the player, once for each page, until the tutorial is over, with the
 // game as fast as it goes meanwhile, as after a film skip (FFX's Sphere Grid tutorial: 40 pages, about 50 s at the normal speed).
 // While a tutorial page is in use Triangle does not reach the game (2026-12-20)
 std::uint64_t g_tutorial_skip_from = 0;   // the frame the program's presses started at; 0 when not skipping
@@ -1165,6 +1217,17 @@ void skip_press() {
     menu_paint();
 }
 void set_speed(int speed);
+void menu_command(quickmenu::Command c, int step);
+void button_script_tick();
+// PS2_SHAPE_AT=<frame>,... (tests): F3 at those frames
+void shape_script_tick() {
+    static const std::string text = ps2::os::env("PS2_SHAPE_AT");
+    static std::size_t at = 0;
+    if (at >= text.size() || ps2::frames_run() < std::strtoull(text.c_str() + at, nullptr, 10)) return;
+    const std::size_t end = text.find(',', at);
+    at = end == std::string::npos ? text.size() : end + 1;
+    menu_command(quickmenu::Command::shape, 1);
+}
 // PS2_SPEED_AT=<frame>:<speed>,... (tests): the game speed changes at those frames, as F6 would
 void speed_script_tick() {
     static std::vector<std::pair<std::uint64_t, int>> steps = [] {
@@ -1187,6 +1250,8 @@ void speed_script_tick() {
 // each vblank: the prompt goes away after its time, or when the film ends
 void skip_tick() {
     speed_script_tick();
+    shape_script_tick();
+    button_script_tick();
     skip_fast_start();   // a skip from elsewhere (PS2_FILM_SKIP_AT) too
     skip_fast_tick();
     static std::uint32_t tutorials = 0;   // from 0, as the count: a tutorial already up in a loaded save state gets its hint too
@@ -1266,6 +1331,7 @@ void poll_port(int port) {
         static bool pressing = false;
         static std::uint64_t since_change = 0;
         const std::uint64_t f = ps2::frames_run(), since = f - std::min(f, g_tutorial_skip_from);
+        if (f < since_change) since_change = 0;   // (a state from before was loaded)
         if (!ps2::tutorial_session() || since > kTutorialSkipMost) {
             std::fprintf(stderr, "[tutorial] skip done at frame %llu%s\n", static_cast<unsigned long long>(f), since > kTutorialSkipMost ? " (time up)" : "");
             g_tutorial_skip_from = 0;
@@ -1279,7 +1345,7 @@ void poll_port(int port) {
             // fast while a page is in use or the menu is open (the tutorial's own pauses), the normal speed in a pause with the menu closed
             const bool want = g_tutorial_fast && ps2::tutorial_busy();
             if (want && !g_tutorial_fast_on && !g_skip_fast_until && g_speed.load() == 1) {
-                g_skip_fast_until = f + kTutorialSkipMost;
+                g_skip_fast_from = f, g_skip_fast_until = f + kTutorialSkipMost;
                 g_skip_fast_serial = ps2::iop::kernel::film_serial();
                 g_speed = 4;
                 if (ps2::twin::heard()) ps2::twin::want(4);   // (the music goes on as it was, if it already goes on its own)
@@ -1291,7 +1357,7 @@ void poll_port(int port) {
             }
             if (pressing && f >= since_change + 3) { pressing = false; since_change = f; }
             else if (!pressing && ps2::tutorial_up() && f >= since_change + 4) { pressing = true; since_change = f; }
-            if (pressing) pressed |= kCross;
+            if (pressing) pressed |= circle_confirms() ? kCircle : kCross;
         }
     }
     static std::uint64_t last[2] = {~0ull, ~0ull};
@@ -1372,9 +1438,19 @@ bool g_hd_locked = false;
 // the films made HD (gpu.cpp film::init, keys.ini 'film_hd'), from the next start; 60 FPS (gpu.cpp mid, keys.ini 'fps60'), at once
 bool g_film_run = false, g_film_pick = false, g_film_locked = false;
 bool g_world_run = false, g_world_pick = false, g_world_locked = false;   // the 3D world made HD (gpu.cpp g_tex_made, keys.ini 'hd_world'), from the next start
+// the game's letters drawn again (gpu.cpp load_letters, keys.ini 'hd_letters'), shown or not at once: 1 on, 2 slim (their other design), 0 off, -1 auto (with any of the HD options)
+int g_letters_pick = -1;
+bool g_letters_locked = false;
+bool g_mods_on = !ps2::os::env("PS2_MODS").empty();   // the mods the game was started with (the launcher's Mods tab), shown or not at once (keys.ini 'mods')
 bool g_fps60 = false;
 bool on_deck() { return ps2::os::env("PS2_GPU_DECK") == "1"; }   // the game draws on a Steam Deck's graphics (gpu.cpp says so when it has picked the card)
 bool hd_state(int pick) { return pick < 0 ? ps2::os::env("PS2_GPU_INTEGRATED") != "1" || on_deck() : pick == 1; }
+int letters_state() { return g_letters_pick < 0 ? ps2::gs::gpu::letters_loaded() || hd_state(g_hd_pick) || g_world_pick || g_film_pick : g_letters_pick; }
+int letters_shown() {
+    if (!ps2::gs::gpu::letters_loaded()) return 0;
+    const std::string locked = g_letters_locked ? ps2::os::env("PS2_HD_LETTERS") : "";
+    return g_letters_locked ? (locked == "hide" ? 0 : locked == "slim" ? 2 : 1) : g_letters_pick < 0 ? 1 : g_letters_pick;
+}
 void toggle_detail() {
     g_detail_now = !g_detail_now;
     ps2::gs::gpu::set_detail(g_detail_now);
@@ -1384,10 +1460,9 @@ void toggle_detail() {
 }
 
 void cycle_shape(int step = 1) {
-    // only 4:3 and stretch are offered (2026-12-18, the user: a widescreen that is not as perfect as the HD Remaster's is not wanted;
-    // 16:9 is reached only by a keys.ini line, for work on it)
-    (void)step;
-    const int shape = current_shape() == 0 ? 2 : 0;
+    const auto &order = keymap::kShapeOrder;   // 4:3, 16:9, 16:10, the whole window
+    const int at = static_cast<int>(std::find(std::begin(order), std::end(order), current_shape()) - std::begin(order));
+    const int shape = order[(at + (step < 0 ? keymap::kShapeCount - 1 : 1)) % keymap::kShapeCount];
     apply_shape(shape);
     g_keys.shape = shape;
     g_notice_text = std::string("Picture shape (F3): ") + keymap::shape_name(shape);
@@ -1395,7 +1470,11 @@ void cycle_shape(int step = 1) {
     refresh_title();
     std::fprintf(stderr, "[video] picture shape %s\n", keymap::shape_word(shape));
     rewrite_keys_file([](const std::string &t) { return keymap::with_shape(t, g_keys.shape); }, "picture shape");
-    if (g_menu.is_open()) g_menu_redraw = true;  // the game waits under the menu: its last picture is shown again, in the new shape
+    if (g_menu.is_open()) {   // the game waits under the menu: its last picture is of the old shape, so it goes on for a moment (0.2 s) and makes some in the new one
+        g_menu_redraw = true;
+        g_menu_quiet = true;
+        g_menu_steps = 12;
+    }
 }
 
 // --- the quick menu ---
@@ -1441,6 +1520,7 @@ void menu_paint(bool show_again) {
         v.scale_now = g_scale_now;
         v.scale_next = g_scale_next;
         v.scale_auto = g_scale_auto;
+        v.scale_ahead = ps2::gs::gpu::scale_ahead() != 0;
         v.scale_locked = false;
         v.sharp_now = g_sharp_now;
         v.sharp_next = g_sharp_next;
@@ -1452,12 +1532,15 @@ void menu_paint(bool show_again) {
         v.hd_locked = g_hd_locked;
         v.world_now = g_world_run, v.world_next = g_world_pick, v.world_locked = g_world_locked;
         v.film_now = g_film_run, v.film_next = g_film_pick, v.film_locked = g_film_locked;
+        v.letters_now = letters_shown(), v.letters_next = letters_state(), v.letters_locked = g_letters_locked;
+        v.mods = g_mods_on;
         v.fps60 = g_fps60;
         v.distant_next = g_distant_next;
         v.distant_locked = g_distant_locked;
         v.fullscreen = SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN;
         v.show_fps = g_fps_on;
         v.show_vram = g_vram_on;
+        v.vsync = g_vsync_on;
         v.volume = g_volume;
         v.speed = g_speed;
         v.load_choice = load_choice_text();
@@ -1483,7 +1566,7 @@ void menu_paint(bool show_again) {
         v.pad = g_menu_pad;
         if (g_menu.on_options_page()) {
             for (const GameOption &o : g_options_list)
-                v.option_rows.push_back({keymap::tr(o.en.c_str(), o.pt.c_str()), keymap::tr(o.note_en.c_str(), o.note_pt.c_str()), option_on(o), o.cheat});
+                v.option_rows.push_back({keymap::tr(o.en.c_str(), o.pt.c_str()), keymap::tr(o.note_en.c_str(), o.note_pt.c_str()), option_on(o), o.casual, o.r3 ? "R3" : "", o.bonus && !ps2::voices::on()});
             v.option_note = g_option_note;
         }
         if (g_menu.on_keys_page()) {
@@ -1665,6 +1748,7 @@ void close_menu(const char *why) {
     SDL_ShowCursor(SDL_DISABLE);
     apply_mouse_mode();
     std::fprintf(stderr, "[menu] the quick menu closes (%s) after %.1f s; the game goes on\n", why, (SDL_GetTicks() - g_menu_opened_ticks) / 1000.0);
+    g_menu_steps = 0, g_menu_quiet = false;
     g_menu_hold.store(false, std::memory_order_release);
 }
 
@@ -1674,6 +1758,40 @@ void set_notice(const std::string &text) {
     g_notice_text = text;
     g_notice_until = SDL_GetTicks() + 5000;
     refresh_title();
+}
+
+// A game option switched, at once and for the next start (keys.ini): what it says about it, "No random battles (cheat): on"
+std::string switch_option(const GameOption &o, const char *who) {
+    if (o.bonus && !ps2::voices::on()) return keymap::tr("Only with the Japanese voices on", "S\xC3\xB3 com as vozes japonesas ligadas");
+    const bool on = !option_on(o);
+    if (o.voices) ps2::voices::set(on);
+    else if (o.bonus) ps2::voices::set_bonus(on);
+    else if (o.cheat) ps2::set_cheat(o.name, on);
+    else ps2::set_host_flag(o.flag, on);
+    const std::string key = o.key, value = on ? "on" : "off";
+    rewrite_keys_file([&](const std::string &t) { return keymap::with_setting(t, key, value); }, "game option");
+    std::fprintf(stderr, "%s game option %s: %s\n", who, o.en.c_str(), on ? "on" : "off");
+    return std::string(keymap::tr(o.en.c_str(), o.pt.c_str())) + ": " + (on ? keymap::tr("on", "ligado") : keymap::tr("off", "desligado"));
+}
+// R3 alone while playing: the option that has it in the game's list (Final Fantasy X's random battles; the user, 27/12) is switched, with a word over the picture. A stick is pressed in without meaning to: only for
+// an option that takes nothing from the player (not one that makes the achievements casual)
+void button_option() {
+    for (const GameOption &o : g_options_list) {
+        if (!o.r3) continue;
+        g_note_text = switch_option(o, "[R3]");
+        g_note_until = SDL_GetTicks() + 2500;
+        menu_paint();
+        return;
+    }
+}
+// PS2_R3_AT=<frame>,... (tests): R3 alone at those frames
+void button_script_tick() {
+    static const std::string text = ps2::os::env("PS2_R3_AT");
+    static std::size_t at = 0;
+    if (at >= text.size() || ps2::frames_run() < std::strtoull(text.c_str() + at, nullptr, 10)) return;
+    const std::size_t end = text.find(',', at);
+    at = end == std::string::npos ? text.size() : end + 1;
+    button_option();
 }
 
 constexpr int kSpeeds[] = {1, 2, 4};     // the game speeds offered (quick menu, F6)
@@ -1769,6 +1887,7 @@ const Preset kPresets[4] = {{2, 1, 2, 1, false, false, false, false, false, "Lig
 constexpr int kPresetDeck = 3, kPresetCustom = 4;
 bool deck_chosen() { return g_keys.deck < 0 ? on_deck() : g_keys.deck == 1; }
 int own_scale() { return std::min(auto_scale(), ps2::os::env("PS2_GPU_INTEGRATED") == "1" ? 2 : 4); }   // what Auto gives, before what it learnt
+int auto_now() { return std::max(1, std::min({own_scale(), auto_cap(), room_scale()})); }                  // ... and after it
 // 60 FPS stopped three times in one run: this PC does not keep up. The launcher reads it the next time it opens, turns it off where a preset had it on, and says so. Turned on by hand it is tried again.
 std::filesystem::path no_60_path() { return ps2::os::path(g_keys_path).parent_path() / "auto_60fps.txt"; }
 bool no_60() { std::error_code ec; return std::filesystem::exists(no_60_path(), ec); }
@@ -1788,17 +1907,23 @@ int current_preset() {
     const int own = pc_preset();
     for (const int p : {kPresetDeck, 0, 1, 2}) {
         const Preset &k = kPresets[p];
-        const bool fast = ps2::refresh_rate() > 55;   // (the game at 60 Hz: no pictures in between, whatever the preset)
+        const bool fast = sped_up();   // (the game at 60 Hz: no pictures in between, whatever the preset)
         if (p == kPresetDeck && (!deck_chosen() || fast)) continue;
         if (g_fps60 != (k.fps60 && !fast) && !(k.fps60 && no_60())) continue;
-        if (static_cast<int>(ps2::video_scale()) != k.scale && !(g_scale_auto && p == own)) continue;
+        if (const int now = static_cast<int>(ps2::video_scale()); p == own ? !g_scale_auto && now != auto_now() : now != k.scale) continue;   // (this PC's own one: with what Auto gives)
         if (aa_index() == k.aa && (g_look >> 1) == k.look && g_sharp_next == k.text && g_detail_now && g_distant_next == k.distant && hd_state(g_hd_pick) == k.hd && (g_world_pick == (k.world && !on_deck()) || (k.world && !g_world_pick && no_world())) &&
             g_film_pick == (k.film && !on_deck()))   // (a Deck has no HD 3D world and no HD films)
             return p;
     }
     return kPresetCustom;
 }
-std::string preset_name(int p) { return p < kPresetCustom ? keymap::tr(kPresets[p].en, kPresets[p].pt) : keymap::tr("Custom", "Personalizado"); }
+std::string preset_name(int p) {   // (this PC's own one with the resolution that Auto gives: Quality on a card that 4x leaves without room says 3x)
+    if (p >= kPresetCustom) return keymap::tr("Custom", "Personalizado");
+    std::string s = keymap::tr(kPresets[p].en, kPresets[p].pt);
+    const std::string was = std::to_string(kPresets[p].scale) + "x";
+    if (const std::size_t at = p == pc_preset() ? s.find(was) : std::string::npos; at != std::string::npos) s.replace(at, was.size(), std::to_string(auto_now()) + "x");
+    return s;
+}
 // The options of a preset that are used from the next start (HD, distant textures), and 60 FPS and texture detail, used at once
 void take_preset(int p) {
     const Preset &k = kPresets[p];
@@ -1822,10 +1947,19 @@ void take_preset(int p) {
         g_distant_next = k.distant, g_keys.distant = k.distant ? 1 : 0;
         rewrite_keys_file([](const std::string &t) { return keymap::with_distant(t, g_distant_next); }, "distant textures");
     }
-    if (const bool fps60 = k.fps60 && ps2::refresh_rate() <= 55; g_fps60 != fps60) {   // (at once)
+    if (const bool fps60 = k.fps60 && !sped_up(); g_fps60 != fps60) {   // (at once)
         g_fps60 = fps60, g_keys.fps60 = fps60 ? 1 : 0;
         ps2::gs::gpu::mid_rate(fps60 ? 60 : 0);
         rewrite_keys_file([](const std::string &t) { return keymap::with_fps60(t, g_fps60); }, "60 FPS");
+    }
+    if (p == kPresetDeck && on_deck() && current_shape() != 3) {   // (its screen's)
+        apply_shape(3), g_keys.shape = 3;
+        rewrite_keys_file([](const std::string &t) { return keymap::with_shape(t, 3); }, "picture shape");
+    }
+    if (p == kPresetDeck && !g_vsync_on) {   // (its own compositor shows whole pictures anyway)
+        g_vsync_on = true, g_keys.vsync = 1;
+        ps2::gs::gpu::set_vsync(true);
+        rewrite_keys_file([](const std::string &t) { return keymap::with_vsync(t, true); }, "V-Sync");
     }
     if (!g_detail_now) {
         g_detail_now = true, g_keys.detail = 1;
@@ -1850,7 +1984,7 @@ void apply_preset(int p) {
     rewrite_keys_file([](const std::string &t) { return keymap::with_smaa(t, g_smaa); }, "SMAA");
     auto_cap_set(4);   // picked by hand: auto forgets what it learnt
     const bool own = p == pc_preset();   // this PC's own one: Auto, which goes a step down by itself when the card does not keep up; another: its number
-    if (const int scale = own ? own_scale() : k.scale; static_cast<int>(ps2::video_scale()) != scale || g_scale_auto != own) {
+    if (const int scale = own ? auto_now() : k.scale; static_cast<int>(ps2::video_scale()) != scale || g_scale_auto != own) {
         g_scale_now = g_scale_next = scale;
         ps2::set_video_scale(static_cast<std::uint32_t>(scale));
         g_scale_auto = own;
@@ -1940,7 +2074,7 @@ void menu_command(quickmenu::Command c, int step) {
         const int to = ((pos % 5) + 5) % 5;
         if (to == 0) {   // Auto: by the screen (2x at most on a chip inside the processor), no higher than it learnt (auto_lower)
             g_scale_auto = true;
-            g_scale_now = g_scale_next = std::max(1, std::min({auto_scale(), ps2::os::env("PS2_GPU_INTEGRATED") == "1" ? 2 : 4, auto_cap()}));
+            g_scale_now = g_scale_next = auto_now();
             g_keys.scale = 0;
             rewrite_keys_file([](const std::string &t) { return keymap::with_scale(t, 0); }, "resolution");
         } else {
@@ -2020,8 +2154,29 @@ void menu_command(quickmenu::Command c, int step) {
         set_notice(std::string("HD films: ") + (g_film_pick ? "on" : "off") + (g_film_run == g_film_pick ? "" : ", used when the game starts the next time"));
         std::fprintf(stderr, "[menu] HD films %s for the next start (this run: %s)\n", g_film_pick ? "on" : "off", g_film_run ? "on" : "off");
         break;
+    case Command::hd_letters: {
+        if (g_letters_locked) {
+            set_notice("PS2_HD_LETTERS is set");
+            break;
+        }
+        g_letters_pick = g_keys.hd_letters = (letters_state() + (step < 0 ? 2 : 1)) % 3;
+        ps2::gs::gpu::set_letters(g_letters_pick);
+        rewrite_keys_file([](const std::string &t) { return keymap::with_hd_letters(t, g_letters_pick); }, "HD letters");
+        const bool later = g_letters_pick && !ps2::gs::gpu::letters_loaded();
+        const char *const word = g_letters_pick == 2 ? "slim" : g_letters_pick ? "on" : "off";
+        set_notice(std::string("HD letters: ") + word + (later ? ", used when the game starts the next time" : ""));
+        std::fprintf(stderr, "[menu] HD letters %s%s\n", word, later ? ", from the next start" : "");
+        break;
+    }
+    case Command::mods:
+        g_mods_on = !g_mods_on, g_keys.mods = g_mods_on ? 1 : 0;
+        ps2::gs::gpu::set_mods(g_mods_on);
+        rewrite_keys_file([](const std::string &t) { return keymap::with_mods(t, g_mods_on); }, "Mods");
+        set_notice(std::string("Mods: ") + (g_mods_on ? "on" : "off"));
+        std::fprintf(stderr, "[menu] mods %s (%u with pictures)\n", g_mods_on ? "on" : "off", ps2::gs::gpu::mods_loaded());
+        break;
     case Command::fps60:
-        if (!g_fps60 && ps2::refresh_rate() > 55) {   // (the pictures in between are made for the game's own 50)
+        if (!g_fps60 && sped_up()) {   // (the pictures in between are made for the game's own 50)
             set_notice(keymap::tr("The game is at 60 Hz: choose 60 FPS in the launcher instead (Display)", "O jogo est\xC3\xA1 a 60 Hz: escolhe antes 60 FPS no launcher (Ecr\xC3\xA3)"));
             break;
         }
@@ -2052,6 +2207,12 @@ void menu_command(quickmenu::Command c, int step) {
         std::fprintf(stderr, "[menu] FPS box %s\n", g_fps_on ? "on" : "off");
         if (!g_menu.is_open()) menu_paint(false);
         break;
+    case Command::vsync:
+        g_vsync_on = !g_vsync_on;
+        g_keys.vsync = g_vsync_on ? 1 : 0;
+        ps2::gs::gpu::set_vsync(g_vsync_on);
+        rewrite_keys_file([](const std::string &t) { return keymap::with_vsync(t, g_vsync_on); }, "V-Sync");
+        break;
     case Command::vram:
         g_vram_on = !g_vram_on;
         g_keys.vram = g_vram_on ? 1 : 0;
@@ -2079,12 +2240,12 @@ void menu_command(quickmenu::Command c, int step) {
         std::fprintf(stderr, "[menu] Nintendo layout %s\n", g_nintendo_layout ? "on" : "off");
         break;
     case Command::defaults: {
-        // every setting of the menu as it is when keys.ini has none of them: sharp, SMAA, stretch, Auto, sharpest text and menus (from
+        // every setting of the menu as it is when keys.ini has none of them: sharp, SMAA, the shape, Auto, sharpest text and menus (from
         // the next start), full screen; the keys are left as they are (Change keys has its own). The look without its smooth edges
         // (FXAA), as the launcher writes it with SMAA (framework.md 4.2). What the presets hold is that of this PC's own one, as the launcher's
         // defaults (26/12; before, the Light one's edges and text on a small screen or a chip inside the processor).
         auto_cap_set(4), no_60_set(false);
-        const int default_scale = own_scale();
+        const int default_scale = auto_now();
         const Preset &own = kPresets[pc_preset()];
         take_preset(pc_preset());
         if (!g_look_forced) {
@@ -2103,9 +2264,9 @@ void menu_command(quickmenu::Command c, int step) {
         rewrite_keys_file([](const std::string &t) { return keymap::with_volume(t, 100); }, "volume");
         set_speed(1);
         ps2::set_video_options(video_options_now());
-        apply_shape(2);
-        g_keys.shape = 2;
-        rewrite_keys_file([](const std::string &t) { return keymap::with_shape(t, 2); }, "picture shape");
+        apply_shape(default_shape());
+        g_keys.shape = default_shape();
+        rewrite_keys_file([](const std::string &t) { return keymap::with_shape(t, default_shape()); }, "picture shape");
         g_scale_now = g_scale_next = default_scale;  // by the screen and the card
         ps2::set_video_scale(static_cast<std::uint32_t>(g_scale_now));
         g_keys.scale = 0;
@@ -2123,17 +2284,32 @@ void menu_command(quickmenu::Command c, int step) {
         g_vram_text.clear();
         g_keys.vram = 0;
         rewrite_keys_file([](const std::string &t) { return keymap::with_vram(t, false); }, "Show VRAM");
+        if (!g_vsync_on) {
+            g_vsync_on = true, g_keys.vsync = 1;
+            ps2::gs::gpu::set_vsync(true);
+            rewrite_keys_file([](const std::string &t) { return keymap::with_vsync(t, true); }, "V-Sync");
+        }
         g_icons_choice = -1;
         g_keys.icons = -1;
-        g_nintendo_layout = true;
+        g_nintendo_layout = !circle_confirms();
         g_keys.nintendo = 1;
         rewrite_keys_file([](const std::string &t) { return keymap::with_nintendo(t, true); }, "Nintendo layout");
         rewrite_keys_file([](const std::string &t) { return keymap::with_icons(t, -1); }, "button icons");
         apply_icons();
+        if (!g_letters_locked && g_letters_pick >= 0) {
+            g_letters_pick = g_keys.hd_letters = -1;
+            ps2::gs::gpu::set_letters(1);
+            rewrite_keys_file([](const std::string &t) { return keymap::with_hd_letters(t, -1); }, "HD letters");
+        }
+        if (g_mods_on) {   // (the default is the game as it is)
+            g_mods_on = false, g_keys.mods = 0;
+            ps2::gs::gpu::set_mods(false);
+            rewrite_keys_file([](const std::string &t) { return keymap::with_mods(t, false); }, "Mods");
+        }
         set_fullscreen(true);
         refresh_title();
         set_notice("Default settings");
-        std::fprintf(stderr, "[menu] default settings: the %s preset, stretch, resolution Auto (%dx by the screen and the card), full screen, FPS box off\n", own.en, g_scale_now);
+        std::fprintf(stderr, "[menu] default settings: the %s preset, shape %s, resolution Auto (%dx by the screen and the card), full screen, FPS box off\n", own.en, keymap::shape_word(default_shape()), g_scale_now);
         break;
     }
     case Command::change_keys: g_key_note.clear(); break;  // (the menu has switched to its keys page)
@@ -2142,14 +2318,7 @@ void menu_command(quickmenu::Command c, int step) {
     case Command::option_toggle: {
         const int i = g_menu.option_row();
         if (i < 0 || i >= static_cast<int>(g_options_list.size())) break;
-        const GameOption &o = g_options_list[static_cast<std::size_t>(i)];
-        const bool on = !option_on(o);
-        if (o.cheat) ps2::set_cheat(o.name, on);
-        else ps2::set_host_flag(o.flag, on);
-        const std::string key = o.key, value = on ? "on" : "off";
-        rewrite_keys_file([&](const std::string &t) { return keymap::with_setting(t, key, value); }, "game option");
-        g_option_note = std::string(keymap::tr(o.en.c_str(), o.pt.c_str())) + ": " + (on ? keymap::tr("on", "ligado") : keymap::tr("off", "desligado"));
-        std::fprintf(stderr, "[menu] game option %s: %s\n", o.en.c_str(), on ? "on" : "off");
+        g_option_note = switch_option(g_options_list[static_cast<std::size_t>(i)], "[menu]");
         break;
     }
     case Command::key_edit: g_key_note.clear(); break;     // (the highlighted line waits for a key now)
@@ -2238,6 +2407,8 @@ bool g_sticks_wait_release = false;
 // R3 stays the quick menu's. Counted when L3 goes up, so the menu's L3 + R3 never changes the speed.
 bool g_l3_down = false, g_l3_combo = false;
 Uint32 g_l3_at = 0;
+bool g_r3_down = false, g_r3_combo = false;   // R3 alone, the same way: the game option that has it (button_option)
+Uint32 g_r3_at = 0;
 
 bool menu_event(const SDL_Event &e) {
     using quickmenu::Command;
@@ -2249,16 +2420,24 @@ bool menu_event(const SDL_Event &e) {
             g_l3_down = true;
             g_l3_at = SDL_GetTicks();
             g_l3_combo = g_menu.is_open() || (pad && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_RIGHTSTICK));
+            if (g_r3_down) g_r3_combo = true;
         } else if (!left && down) {
             if (g_l3_down) g_l3_combo = true;
+            g_r3_down = true;
+            g_r3_at = SDL_GetTicks();
+            g_r3_combo = g_menu.is_open() || (pad && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_LEFTSTICK));
         } else if (left && !down && g_l3_down) {
             g_l3_down = false;
             if (!g_l3_combo && !g_menu.is_open() && SDL_GetTicks() - g_l3_at < 600) toggle_speed();
+        } else if (!left && !down && g_r3_down) {
+            g_r3_down = false;
+            if (!g_r3_combo && !g_menu.is_open() && SDL_GetTicks() - g_r3_at < 600) button_option();
         }
     }
     if (e.type == SDL_CONTROLLERBUTTONUP && (e.cbutton.button == SDL_CONTROLLER_BUTTON_LEFTSTICK || e.cbutton.button == SDL_CONTROLLER_BUTTON_RIGHTSTICK))
         g_sticks_wait_release = false;
     if (!g_menu.is_open()) {
+        if (e.type == SDL_KEYDOWN && !e.key.repeat && std::count(g_keys.inputs[keymap::R3].begin(), g_keys.inputs[keymap::R3].end(), static_cast<int>(e.key.keysym.scancode))) button_option();   // (the key the player gave R3)
         if (e.type == SDL_KEYDOWN && !e.key.repeat && is_menu_key(e.key.keysym.scancode)) {
             open_menu((std::string("key ") + SDL_GetScancodeName(e.key.keysym.scancode)).c_str());
             return true;
@@ -2290,6 +2469,10 @@ bool menu_event(const SDL_Event &e) {
         g_menu.move(step);
         g_option_note.clear();   // the Game options page shows the highlighted option's note again
         menu_paint();
+    };
+    const auto menu_button = [](SDL_GameControllerButton b) {   // the menu is used with the game's own buttons: the one that confirms there chooses here
+        if (!circle_confirms()) return b;
+        return b == SDL_CONTROLLER_BUTTON_A ? SDL_CONTROLLER_BUTTON_B : b == SDL_CONTROLLER_BUTTON_B ? SDL_CONTROLLER_BUTTON_A : b;
     };
     // Esc, Circle, the right mouse button: one page back on the keys page, else the menu closes
     const auto back = [](const char *why) {
@@ -2349,12 +2532,12 @@ bool menu_event(const SDL_Event &e) {
     }
     case SDL_KEYUP: return true;
     case SDL_CONTROLLERBUTTONDOWN:
-        switch (face_button(SDL_GameControllerFromInstanceID(e.cbutton.which), static_cast<SDL_GameControllerButton>(e.cbutton.button))) {
+        switch (menu_button(face_button(SDL_GameControllerFromInstanceID(e.cbutton.which), static_cast<SDL_GameControllerButton>(e.cbutton.button)))) {
         case SDL_CONTROLLER_BUTTON_DPAD_UP: move(-1); break;
         case SDL_CONTROLLER_BUTTON_DPAD_DOWN: move(1); break;
         case SDL_CONTROLLER_BUTTON_DPAD_LEFT: side(-1); break;
         case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: side(1); break;
-        case SDL_CONTROLLER_BUTTON_A: menu_command(g_menu.choose(), 1); break;  // Cross (the bottom button)
+        case SDL_CONTROLLER_BUTTON_A: menu_command(g_menu.choose(), 1); break;  // Cross (the bottom button; menu_button)
         case SDL_CONTROLLER_BUTTON_B: back("Circle"); break;              // Circle (the right one)
         case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: if (!g_menu.on_keys_page()) set_language(keymap::language() - 1); break;   // L1: the flag at the left
         case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: if (!g_menu.on_keys_page()) set_language(keymap::language() + 1); break;  // R1: at the right
@@ -2442,8 +2625,16 @@ void show_notice() {
         g_note_until = SDL_GetTicks() + 10000;
         menu_paint(false);
     }
-    if (static bool told = false; !told && ps2::gs::gpu::mid::g_gave_up) {   // 60 FPS went off by itself
-        told = true;
+    static int ahead = 0;   // another resolution, while the card's driver compiles what it needs (5 to 20 s, the first time): its row in the menu says so, or the corner
+    if (const int to = ps2::gs::gpu::scale_ahead(); to != ahead) {
+        ahead = to;
+        read_compile_progress(true);
+        if (g_menu.is_open()) menu_paint();
+    }
+    static bool no_60_told = false;
+    if (no_60_told && !ps2::gs::gpu::mid::g_gave_up) no_60_told = false, no_60_set(false);   // (tried again at a lower resolution)
+    if (!no_60_told && ps2::gs::gpu::mid::g_gave_up) {   // 60 FPS went off by itself
+        no_60_told = true;
         no_60_set(true);
         g_note_text = keymap::tr("60 FPS turned off: this PC could not keep up (try a lower resolution)",
                                  "60 FPS desligados: este PC n\xC3\xA3o acompanhava (experimenta uma resolu\xC3\xA7\xC3\xA3o mais baixa)");
@@ -2548,6 +2739,20 @@ void poll() {
             const std::string v = ps2::os::env("PS2_SPEED_TEST");
             if (!v.empty()) set_speed(std::atoi(v.c_str()));
             if (!ps2::os::env("PS2_SKIP_KEY_TEST").empty()) g_last_keyboard = true, apply_icons();   // (tests: the film skip prompt as for the keyboard)
+        }
+    }
+    {   // PS2_MODS_TEST=<frame>,<frame>... (tests): the mods shown or not at those frames, as the quick menu does
+        static std::string left = ps2::os::env("PS2_MODS_TEST");
+        if (!left.empty() && ps2::frames_run() >= std::strtoull(left.c_str(), nullptr, 10)) {
+            left = left.find(',') == std::string::npos ? std::string() : left.substr(left.find(',') + 1);
+            menu_command(quickmenu::Command::mods, 1);
+        }
+    }
+    {   // PS2_LETTERS_TEST=<frame>,<frame>... (tests): HD letters switched at those frames, as the quick menu does
+        static std::string left = ps2::os::env("PS2_LETTERS_TEST");
+        if (!left.empty() && ps2::frames_run() >= std::strtoull(left.c_str(), nullptr, 10)) {
+            left = left.find(',') == std::string::npos ? std::string() : left.substr(left.find(',') + 1);
+            menu_command(quickmenu::Command::hd_letters, 1);
         }
     }
     window_stage("window thread: starting a pass of poll()");
@@ -3052,7 +3257,7 @@ std::string amount(long long b, bool pt) {
 // "VRAM: jogo 850 MB (+120 MB partilhada) - placa 3,1 / 24,0 GB"; empty when nothing could be read
 std::string line(const Info &i, bool shown) {   // shown: in the menu's language (and 0,7 GB), else English for the log
     const bool pt = shown && keymap::decimal_comma();
-    const auto w = [shown](const char *en, const char *p) { return std::string(shown ? keymap::tr(en, p) : en); };
+    const auto w = [shown](const char *en, const char *p) { return std::string(shown && keymap::language() != 6 ? keymap::tr(en, p) : en); };   // (the FPS box has Latin letters only: in Japanese its words are the English ones)
     std::string s;
     if (i.game >= 0) {
         s = w("game ", "jogo ") + amount(i.game, pt);
@@ -3131,16 +3336,18 @@ void write() {
 }
 }  // namespace gprof
 
-void read_compile_progress() {
+void read_compile_progress(bool now) {
     static const std::string path = ps2::os::env("PS2_PRE_PROGRESS");
     static Uint32 next = 0;
-    if (path.empty() || SDL_GetTicks() < next) return;
+    if (!now && (path.empty() || SDL_GetTicks() < next)) return;
     next = SDL_GetTicks() + 1000;
     std::string text;
     std::error_code error;
     const std::filesystem::path p = ps2::os::path(path);
     const auto when = std::filesystem::last_write_time(p, error);
-    if (!error && std::filesystem::file_time_type::clock::now() - when < std::chrono::minutes(2)) {
+    if (const int to = ps2::gs::gpu::scale_ahead()) {
+        text = trf("Preparing resolution %s", "A preparar a resolu\xC3\xA7\xC3\xA3o %s", std::to_string(to) + "x");
+    } else if (!error && std::filesystem::file_time_type::clock::now() - when < std::chrono::minutes(2)) {
         unsigned done = 0, total = 0;
         if (std::FILE *f = ps2::os::open(path, "rb")) {
             if (std::fscanf(f, "%u %u", &done, &total) != 2) total = 0;
@@ -3202,6 +3409,52 @@ void auto_lower(double pictures_per_s, double busy_pct, bool measured) {
     const std::string x = std::to_string(to) + "x";
     g_note_text = trf("Resolution lowered to %s: the graphics card could not keep up (F1 \xE2\x80\xBA Picture to change)",
                       "Resolu\xC3\xA7\xC3\xA3o baixada para %s: a placa gr\xC3\xA1" "fica n\xC3\xA3o acompanhava (F1 \xE2\x80\xBA Imagem para mudar)", x);
+    g_note_until = SDL_GetTicks() + 8000;
+    menu_paint(false);
+}
+
+// Every second of play (show_speed), for "auto": the rule above sees a game that is slow for 20 s, and not a card that keeps the speed with nothing left, where each spell and each change of camera slows the game and
+// its sound for a second or two (27/12, a player's RTX 4060 laptop at 4x with 60 FPS). A second without room: the graphics chip busy for three quarters of it, and late (as the governor of the pictures in between
+// has it), or with an eighth of those left out. Six of them, each forgotten after a minute with room (the chip less busy than that): one step down, once, and never under 2x, before the third time that 60 FPS stops
+// takes it away. Not while the draw programs are being built. A resolution the player chose gets the note.
+void room_second(double seconds, std::uint64_t vblanks, double gpu_ms) {
+    static int tight = 0, good = 0;
+    static std::uint64_t left = 0;
+    static bool done = false;
+    static const double test = std::atof(ps2::os::env("PS2_ROOM_TEST").c_str());   // tests: 1, every second counts as one without room; more, as on a card that many times slower
+    if (test > 1) gpu_ms *= test;
+    const std::uint64_t out = ps2::gs::gpu::mid::left_out(), more = out >= left ? out - left : 0;
+    left = out;
+    if (done || g_scale_locked || seconds > 3 || ps2::gs::gpu::programs_building()) return;
+    const int now = static_cast<int>(ps2::video_scale()), to = now - 1;
+    const bool late = static_cast<double>(vblanks) < 0.97 * static_cast<double>(ps2::refresh_rate()) * seconds || (test > 1 && gpu_ms > 1000.0 * seconds), uneven = g_fps60 && static_cast<double>(more) > 7.5 * seconds;
+    if (test != 1 && gpu_ms < 750.0 * seconds) {
+        if (++good >= 60) good = 0, tight = std::max(0, tight - 1);
+        return;
+    }
+    if (test != 1 && !late && !uneven) return;   // (full, but it keeps up)
+    ++tight;
+    std::fprintf(stderr, "[video] a second without room at %dx: %.0f of %u vblanks, %llu pictures in between left out, the graphics chip busy %.0f%% (%d of 6)\n", now, static_cast<double>(vblanks) / seconds,
+                 static_cast<unsigned>(ps2::refresh_rate()), static_cast<unsigned long long>(more), gpu_ms / seconds / 10.0, tight);
+    if (tight < 6) return;
+    tight = 0, done = true;
+    if (now <= 2 || (g_scale_auto && now < own_scale())) return;   // (a step down already)
+    const std::string x = std::to_string(now) + "x", y = std::to_string(to) + "x";
+    if (!g_scale_auto) {
+        std::fprintf(stderr, "[video] the graphics chip has no room for the heavy moments at %dx: %dx should (a note; the resolution stays)\n", now, to);
+        g_note_text = trf("The graphics card cannot keep up at %s: try %s in F1 \xE2\x80\xBA Picture \xE2\x80\xBA Resolution",
+                          "A placa gr\xC3\xA1" "fica n\xC3\xA3o acompanha a %s: experimenta %s em F1 \xE2\x80\xBA Imagem \xE2\x80\xBA Resolu\xC3\xA7\xC3\xA3o", x, y);
+        g_note_until = SDL_GetTicks() + 10000;
+        menu_paint(false);
+        return;
+    }
+    ps2::set_video_scale(static_cast<std::uint32_t>(to));
+    g_scale_now = g_scale_next = to;
+    auto_learn(auto_cap(), to);
+    std::fprintf(stderr, "[video] auto: no room for the heavy moments at %dx (a second at %.0f of %u vblanks, %llu pictures in between left out, busy %.0f%%): %dx from now on (%s)\n", now, static_cast<double>(vblanks) / seconds,
+                 static_cast<unsigned>(ps2::refresh_rate()), static_cast<unsigned long long>(more), gpu_ms / seconds / 10.0, to, auto_cap_path().string().c_str());
+    g_note_text = trf("Resolution lowered to %s: the graphics card could not keep up (F1 \xE2\x80\xBA Picture to change)",
+                      "Resolu\xC3\xA7\xC3\xA3o baixada para %s: a placa gr\xC3\xA1" "fica n\xC3\xA3o acompanhava (F1 \xE2\x80\xBA Imagem para mudar)", y);
     g_note_until = SDL_GetTicks() + 8000;
     menu_paint(false);
 }
@@ -3298,6 +3551,7 @@ void show_speed() {
                         card_vram = vi.total;
                     }
                     gprof::add(static_cast<int>(ps2::video_scale()), static_cast<float>(ms), game_vram, card_vram);
+                    room_second(static_cast<double>(now - sec_start) / freq, sec_frames, gpu_now - sec_gpu);
                 }
                 sec_start = now, sec_frames = 0, sec_gpu = gpu_now;
             }
@@ -3354,6 +3608,22 @@ void show_speed() {
                     parts += one;
                 }
                 if (!parts.empty()) std::fprintf(stderr, "[speed]   threads, %% of one core: %s\n", parts.c_str());
+#ifdef PS2_GPU
+                if (g_gpu_present) {   // who waited for whom, a picture: a slow PC's log says which part is the slow one (and the Steam Deck's driver gives no times of its own)
+                    static double before[6] = {};
+                    double w[6], d[6];
+                    ps2::gs::gpu::waits_ms(w);
+                    for (int i = 0; i < 6; ++i) d[i] = (w[i] - before[i]) / static_cast<double>(log_frames), before[i] = w[i];
+                    static std::uint64_t let_go_before = 0;
+                    const std::uint64_t let_go_now = ps2::gs::gpu::let_go();
+                    char shower[64] = "", gone[64] = "";
+                    if (let_go_now != let_go_before) std::snprintf(gone, sizeof gone, "; %llu shown again without waiting", static_cast<unsigned long long>(let_go_now - let_go_before));
+                    let_go_before = let_go_now;
+                    if (d[5] >= 0.05) std::snprintf(shower, sizeof shower, ", the thread that shows them %.1f", d[5]);
+                    std::fprintf(stderr, "[speed]   waits, ms a picture: the game for the drawing %.1f; the drawing for the game %.1f, for the screen %.1f (its turn %.1f, a free picture %.1f, showing %.1f%s)%s\n", d[0], d[1],
+                                 d[2] + d[3] + d[4] + d[5], d[3], d[2], d[4], shower, gone);
+                }
+#endif
                 if (const std::string mem = vram::line(vram::read(), false); !mem.empty()) std::fprintf(stderr, "[speed]   %s\n", mem.c_str());
                 std::copy(now_threads, now_threads + kKinds, log_threads);
             }
@@ -3510,6 +3780,13 @@ struct FrameLog {
 };
 FrameLog g_frame_log;
 
+// One of the vblanks the game goes on for under the menu
+bool menu_step() {
+    if (g_menu_steps.load() <= 0) return false;
+    --g_menu_steps;
+    return true;
+}
+
 void on_vblank() {
     show_speed();
     poll();
@@ -3518,7 +3795,7 @@ void on_vblank() {
     if (g_frame_log.file) g_frame_log.frame(0.0, 0.0, queued_ms());
     if (g_menu.is_open()) {  // the quick menu: this thread is the window's too, so it answers the window while the game waits
         const double since = audio_seconds();
-        while (g_menu.is_open()) {
+        while (g_menu.is_open() && !menu_step()) {
             poll();
             SDL_Delay(10);
         }
@@ -3531,7 +3808,7 @@ void on_vblank() {
 void hold_for_menu() {
     if (!g_menu_hold.load(std::memory_order_acquire)) return;
     const double since = audio_seconds();
-    while (g_menu_hold.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    while (g_menu_hold.load(std::memory_order_acquire) && !menu_step()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
     if (g_pipe) g_pipe->note_wait(audio_seconds() - since);  // the wait is no slowness of the game: no stretched sound after it
     g_last = 0;
 }
@@ -3665,7 +3942,7 @@ void audio_callback(void *, Uint8 *stream, int length) {
     }
     ps2::crash::test_poll(ps2::crash::Thread::Sound);
     g_pipe->render(reinterpret_cast<std::int16_t *>(stream), static_cast<std::size_t>(length) / 4, audio_seconds(), mix_beep);
-    if (const int volume = g_speed.load(std::memory_order_relaxed) > 1 && !ps2::twin::heard() ? 0 : g_volume.load(std::memory_order_relaxed); volume < 100) {
+    if (const int volume = g_menu_quiet.load(std::memory_order_relaxed) || (g_speed.load(std::memory_order_relaxed) > 1 && !ps2::twin::heard()) ? 0 : g_volume.load(std::memory_order_relaxed); volume < 100) {
         std::int16_t *s = reinterpret_cast<std::int16_t *>(stream);
         const int n = length / 2;
         for (int i = 0; i < n; ++i) s[i] = static_cast<std::int16_t>(s[i] * volume / 100);
@@ -3760,6 +4037,8 @@ bool open_window(bool fullscreen) {
     load_game_options();
     g_fps_on = g_keys.fps == 1 || ps2::os::env("PS2_SHOW_FPS") == "1";
     g_vram_on = g_keys.vram == 1 || ps2::os::env("PS2_SHOW_VRAM") == "1";
+    g_vsync_on = g_keys.vsync != 0;
+    ps2::gs::gpu::set_vsync(g_vsync_on);
     // The inner resolution: PS2_SCALE when it is set, else the 'scale' line of keys.ini (the quick menu writes it), else 1. It is read
     // when the graphics start (run_window, after this), so setting it here is in time.
     // env.txt beside keys.ini (2026-12-20, framework 6.2): one PS2_NAME=value a line ('#' starts a comment), set before the engine
@@ -3795,7 +4074,7 @@ bool open_window(bool fullscreen) {
         std::fprintf(stderr, "[video] resolution %dx from %s (scale = %d)\n", g_keys.scale, g_keys_path.c_str(), g_keys.scale);
     } else if (!g_scale_locked) {
         int lines = 0;
-        const int by_screen = auto_scale(&lines), cap = auto_cap();  // the default: by the screen, no higher than it learnt (auto_lower)
+        const int by_screen = auto_scale(&lines), cap = std::min(auto_cap(), auto_learnt("room"));  // the default: by the screen, no higher than it learnt (auto_lower, room_second)
         const int s = std::min(by_screen, cap);
         if (cap < by_screen) std::fprintf(stderr, "[video] auto: %dx by the screen, %dx on this PC (the graphics chip did not keep up before; %s)\n", by_screen, s,
                                           auto_cap_path().string().c_str());
@@ -3828,8 +4107,11 @@ bool open_window(bool fullscreen) {
     g_world_locked = !ps2::os::env("PS2_HD_TEXTURES").empty();   // the 3D world made HD: PS2_HD_TEXTURES, else the 'hd_world' line, else off
     if (!g_world_locked && g_keys.hd_world == 1) ps2::os::set_env("PS2_HD_TEXTURES", "1");
     g_world_run = g_world_pick = ps2::os::env("PS2_HD_TEXTURES") == "1";
+    g_letters_locked = !ps2::os::env("PS2_HD_LETTERS").empty();   // the letters drawn again: PS2_HD_LETTERS, else the 'hd_letters' line, else with any of the HD options
+    g_letters_pick = g_keys.hd_letters;
+    if (!g_letters_locked && g_letters_pick >= 0) ps2::os::set_env("PS2_HD_LETTERS", g_letters_pick == 2 ? "slim" : g_letters_pick ? "1" : "hide"), ps2::gs::gpu::set_letters(g_letters_pick);
     // 60 FPS: PS2_MID, else the 'fps60' line, else off. Not with the game at 60 Hz (the pictures in between are made for its own 50)
-    if (ps2::os::env("PS2_MID").empty() && g_keys.fps60 == 1 && ps2::refresh_rate() <= 55) ps2::os::set_env("PS2_MID", "60");
+    if (ps2::os::env("PS2_MID").empty() && g_keys.fps60 == 1 && !sped_up()) ps2::os::set_env("PS2_MID", "60");
     g_fps60 = std::atof(ps2::os::env("PS2_MID").c_str()) >= 2;
     g_distant_locked = !ps2::os::env("PS2_MIN_FILTER").empty();
     if (!g_distant_locked && g_keys.distant >= 0) ps2::os::set_env("PS2_MIN_FILTER", g_keys.distant ? "1" : "0");
@@ -3872,7 +4154,7 @@ bool open_window(bool fullscreen) {
     const bool test_window = !ps2::os::env("PS2_WINDOW_DISPLAY").empty();
     if (test_window) SDL_SetHint("SDL_WINDOW_NO_ACTIVATION_WHEN_SHOWN", "1");  // SDL_HINT_WINDOW_NO_ACTIVATION_WHEN_SHOWN (SDL 2.0.22)
     // PS2_WINDOW_SIZE=<w>x<h> (tests): the window's size, e.g. 1920x1080 to see the picture as on a 1080p screen (it may be bigger than the screen it is on)
-    int win_w = ps2::g_options.widescreen || ps2::g_options.stretch ? 1280 : 960, win_h = 720;
+    int win_w = ps2::g_options.widescreen && ps2::g_options.wide_10 ? 1152 : ps2::g_options.widescreen || ps2::g_options.stretch ? 1280 : 960, win_h = 720;
     if (const std::string sz = ps2::os::env("PS2_WINDOW_SIZE"); !sz.empty())
         if (const auto x = sz.find('x'); x != std::string::npos && std::atoi(sz.c_str()) >= 320 && std::atoi(sz.c_str() + x + 1) >= 240) {
             win_w = std::atoi(sz.c_str());

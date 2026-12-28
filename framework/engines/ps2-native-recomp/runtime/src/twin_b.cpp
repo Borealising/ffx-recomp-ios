@@ -69,6 +69,7 @@ namespace disc {
 bool is_open() { return twin_disc_open(); }
 bool read(std::uint32_t sector, std::uint32_t count, void *out) { return twin_disc_read(sector, count, out); }
 bool ready(std::uint32_t sector, std::uint32_t count) { return twin_disc_ready(sector, count); }
+bool read_ahead(std::uint32_t, std::uint32_t, void *) { return false; }   // (read has it)
 std::uint32_t layer1_start() { return twin_disc_layer1(); }
 std::optional<Entry> find(const std::string &path, int layer) {
     Entry e{};

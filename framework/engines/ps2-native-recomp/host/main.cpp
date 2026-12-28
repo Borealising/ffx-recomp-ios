@@ -115,7 +115,7 @@ int usage() {
                  "              [--disc image.iso] [--memcard card.ps2] [--pal | --ntsc] [--trace-syscalls] [--trace-io] [--trace-threads]\n"
                  "              [--trace-iop] [--trace-iop-hle] [--frames-dir dir] [--frame-every n] [--frame-at n]...\n"
                  "              [--press frame:button[+button][:frames]]... [--window] [--fullscreen]\n"
-                 "              [--save-state frame:file] [--load-state file|newest] [--quick-dir dir] [--widescreen] [--patches file]\n"
+                 "              [--save-state frame:file] [--load-state file|newest] [--quick-dir dir] [--widescreen] [--widescreen-10] [--patches file]\n"
                  "              [--record file] [--no-record] [--replay file [--replay-continue]] [--rtc seconds] [--game-dir dir]\n");
     return 2;
 }
@@ -812,6 +812,7 @@ int main(int argc, char **argv) {
         else if (a == "--misses" && i + 1 < argc) ps2::g_options.misses_path = argv[++i];
         else if (a == "--trace-syscalls") ps2::g_options.trace_syscalls = true;
         else if (a == "--widescreen") ps2::g_options.widescreen = true;
+        else if (a == "--widescreen-10") ps2::g_options.widescreen = ps2::g_options.wide_10 = true;   // 16:10
         else if (a == "--language" && i + 1 < argc) {
             // the language the console is set to, which multi-language discs (Urban Reign PAL: en fr de es it) show their text in
             ps2::g_options.language = language_number(argv[++i]);
@@ -1073,3 +1074,22 @@ int main(int argc, char **argv) {
     }
     return result;
 }
+
+#if defined(_WIN32) && defined(__x86_64__)
+// The program's manifest, as the linker's resource section (one directory a level: type 24, name 1, any language): it asks Windows for the segment heap (Windows 10 2004 and up; older ones and Wine pass it over).
+// With the old heap everything in the process waits at one lock for blocks over 16 KB, and AMD's driver holds it for long while it builds the draw programs beside the game: the drawing thread or the game's stood still
+// for 100 to 220 ms at a time (27/12, a stack of each thread at every stop). With this one, the same play had nothing over 35 ms.
+__asm__(
+    ".section .rsrc$01,\"dr\"\n"
+    ".balign 4\n"
+    ".long 0, 0, 0, 0x10000, 24, 0x80000018\n"
+    ".long 0, 0, 0, 0x10000, 1, 0x80000030\n"
+    ".long 0, 0, 0, 0x10000, 0, 0x48\n"
+    ".rva .Lps2_manifest\n"
+    ".long .Lps2_manifest_end - .Lps2_manifest, 0, 0\n"
+    ".Lps2_manifest:\n"
+    ".ascii \"<?xml version='1.0' encoding='UTF-8' standalone='yes'?><assembly xmlns='urn:schemas-microsoft-com:asm.v1' manifestVersion='1.0'><application xmlns='urn:schemas-microsoft-com:asm.v3'><windowsSettings><heapType xmlns='http://schemas.microsoft.com/SMI/2020/WindowsSettings'>SegmentHeap</heapType></windowsSettings></application></assembly>\"\n"
+    ".Lps2_manifest_end:\n"
+    ".balign 8\n"
+    ".text\n");
+#endif

@@ -33,11 +33,14 @@ enum class Command {
     hd_scenery,    // Picture page: the painted scenery made HD on this PC, on or off, from the next start
     hd_world,      // Picture page: the textures of the 3D world made HD on this PC, on or off, from the next start
     film_hd,       // Picture page: the films made HD on this PC, on or off, from the next start
+    hd_letters,    // Picture page: the game's letters drawn again, on, slim or off, at once (only in a game that comes with them: PS2_HD_LETTERS_FILE)
+    mods,          // Picture page: the pictures of the mods the game was started with (PS2_MODS), shown or not, at once (without mods there is no such line)
     fps60,         // Display page: pictures in between the game's own, up to 60 a second, on or off, at once
     display_page,  // the main menu's entry that opens the Display page (shape, full screen, 60 FPS, FPS box, video memory), as the launcher's tab
     distant,       // Picture page: distant textures smooth or normal (four reads of a texture seen small), from the next start
     restart,       // the game starts again as at power-on (asked once, like Quit; the memory card stays as it is)
-    vram           // Picture page: the video memory line in the corner, on or off (apart from the FPS box, 21/12)
+    vram,          // Picture page: the video memory line in the corner, on or off (apart from the FPS box, 21/12)
+    vsync          // Display page: whole pictures only on the screen, on or off, at once
 };
 
 // What the entries show; the window fills it in before each drawing.
@@ -45,9 +48,10 @@ struct Values {
     std::string look;       // "Sharp + smooth edges"
     std::string aa;         // "Edges + temporal"
     std::string preset;     // "Balanced (3x)", "Custom"
-    std::string shape;      // "4:3", "16:9", "Stretch to window"
+    std::string shape;      // "4:3", "16:9", "16:10", "Stretch to window"
     int scale_now = 1;      // the inner resolution the game runs at
     int scale_next = 1;     // the one written in keys.ini for the next start
+    bool scale_ahead = false;   // what it needs is still being compiled: the picture changes when that is there
     bool scale_locked = false;  // PS2_SCALE is set: keys.ini does not count
     bool scale_auto = false;    // keys.ini "scale = auto": by the screen (and lowered when the card does not keep up); shown "Auto (3x)"
     int sharp_now = 1, sharp_next = 1;  // the 2D art filter (0 soft, 1 sharp, 2 sharpest): this run's, and keys.ini's for the next start
@@ -59,12 +63,16 @@ struct Values {
     bool world_locked = false; // PS2_HD_TEXTURES is set
     bool film_now = false, film_next = false;  // the films made HD: this run's, and keys.ini's for the next start
     bool film_locked = false;  // PS2_FILM_HD is set
+    bool mods = false;                     // the pictures of the mods, on the screen now
+    int letters_now = 0, letters_next = 0;  // the letters drawn again (0 the game's own, 1 ours, 2 slim): on the screen now, and what was chosen (not the same when they were not loaded: from the next start)
+    bool letters_locked = false;  // PS2_HD_LETTERS is set
     bool fps60 = false;        // pictures in between, on
     bool distant_now = false, distant_next = false;  // distant textures smooth: this run's, and keys.ini's for the next start
     bool distant_locked = false;  // PS2_MIN_FILTER is set
     bool fullscreen = false;
     bool show_fps = false;  // the speed box in the corner
     bool show_vram = false; // the video memory line in the corner
+    bool vsync = true;      // whole pictures only on the screen
     int volume = 100;       // the game's sound, percent
     int speed = 1;          // fast forward, 1 to 4
     std::string load_choice;  // Quick load: which quick save Enter loads ("1/5 · 17/12 17:46"), chosen with left and right
@@ -86,6 +94,8 @@ struct Values {
         std::string label, note;
         bool on = false;
         bool casual = false;  // switching it on makes the run's achievements casual: a small warning sits next to its switch
+        std::string button;   // the button that switches it while playing ("R3"), in a small box after its name
+        bool waits = false;   // another option has to be on for this one to do anything: dimmed
     };
     std::vector<OptionRow> option_rows;
     std::string option_note;  // what the last switch did ("Double AP: on ...")
@@ -163,7 +173,7 @@ private:
     int rows_y_ = 0, footer_y_ = 0;
     // where the last drawing put the entries, for the mouse
     int entry_x_ = 0, entry_y_ = 0, entry_w_ = 0, entry_h_ = 0;
-    int flag_x_[6] = {}, flag_y_ = 0, flag_w_ = 0, flag_h_ = 0;  // where the last drawing put the flags (window pixels; width 0: none)
+    int flag_x_[8] = {}, flag_y_ = 0, flag_w_ = 0, flag_h_ = 0;  // where the last drawing put the flags (window pixels; width 0: none)
     int flag_hover_ = -1;
 };
 

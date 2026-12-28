@@ -35,7 +35,7 @@ constexpr Info kInfo[ActionCount] = {
     {"right_down", ""},
     {"right_left", ""},
     {"right_right", ""},
-    {"cross", "the four buttons on the right: cross (A) confirm and talk, circle (B) cancel and, held, walk, square (X), triangle (Y) the menu and, in battle, defend"},
+    {"cross", "the four buttons on the right: cross (A) confirm and talk, circle (B) cancel and, held, walk, square (X), triangle (Y) the menu and, in battle, defend (with the Japanese disc the keys of cross confirm and those of circle cancel too)"},
     {"circle", ""},
     {"square", ""},
     {"triangle", ""},
@@ -125,13 +125,14 @@ static int g_language = -1;  // set_language: 0 English .. 5 Italian; -1: PS2_LA
 int language_of(const std::string &code) {
     std::string v;
     for (char ch : code) v += static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    static const char *const kCodes[kLanguageCount] = {"en", "pt", "fr", "es", "de", "it"};
-    static const char *const kWords[kLanguageCount] = {"english", "portugu", "fran", "espa", "deutsch", "ital"};
+    static const char *const kCodes[kLanguageCount] = {"en", "pt", "fr", "es", "de", "it", "ja"};
+    static const char *const kWords[kLanguageCount] = {"english", "portugu", "fran", "espa", "deutsch", "ital", "\xE6\x97\xA5\xE6\x9C\xAC"};
     for (int l = 0; l < kLanguageCount; ++l)
         if (v.rfind(kCodes[l], 0) == 0 || v.rfind(kWords[l], 0) == 0) return l;
     if (v.rfind("french", 0) == 0) return 2;
     if (v.rfind("spanish", 0) == 0) return 3;
     if (v.rfind("german", 0) == 0) return 4;
+    if (v.rfind("japan", 0) == 0) return 6;
     return -1;
 }
 int language() {
@@ -143,27 +144,27 @@ int language() {
     return g_language < 0 ? from_env : g_language;
 }
 bool portuguese() { return language() == 1; }
-bool decimal_comma() { return language() != 0; }
+bool decimal_comma() { return language() != 0 && language() != 6; }   // (Japanese writes 0.7 as English does)
 void set_language(int lang) { g_language = std::clamp(lang, 0, kLanguageCount - 1); }
 const char *language_code(int lang) {
-    static const char *const kCodes[kLanguageCount] = {"en", "pt", "fr", "es", "de", "it"};
+    static const char *const kCodes[kLanguageCount] = {"en", "pt", "fr", "es", "de", "it", "ja"};
     return kCodes[std::clamp(lang, 0, kLanguageCount - 1)];
 }
 const char *language_name(int lang) {
-    static const char *const kNames[kLanguageCount] = {"English", "Portugu\xC3\xAAs", "Fran\xC3\xA7" "ais", "Espa\xC3\xB1ol", "Deutsch", "Italiano"};
+    static const char *const kNames[kLanguageCount] = {"English", "Portugu\xC3\xAAs", "Fran\xC3\xA7" "ais", "Espa\xC3\xB1ol", "Deutsch", "Italiano", "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E"};
     return kNames[std::clamp(lang, 0, kLanguageCount - 1)];
 }
 
 namespace {
-struct Translation { const char *en, *fr, *es, *de, *it; };
+struct Translation { const char *en, *fr, *es, *de, *it, *ja; };
 const Translation kTranslations[] = {
 #include "lang.inc"
 };
 // the texts by their English: the engine's, then the game's file (its lines can add or replace)
-const std::map<std::string, std::array<std::string, 4>> &translations() {
-    static const std::map<std::string, std::array<std::string, 4>> table = [] {
-        std::map<std::string, std::array<std::string, 4>> m;
-        for (const Translation &t : kTranslations) m[t.en] = {t.fr, t.es, t.de, t.it};
+const std::map<std::string, std::array<std::string, 5>> &translations() {
+    static const std::map<std::string, std::array<std::string, 5>> table = [] {
+        std::map<std::string, std::array<std::string, 5>> m;
+        for (const Translation &t : kTranslations) m[t.en] = {t.fr, t.es, t.de, t.it, t.ja};
         if (const std::string file = ps2::os::env("PS2_LANG_FILE"); !file.empty())
             if (std::FILE *f = ps2::os::open(file, "rb")) {
                 std::string text;
@@ -178,15 +179,15 @@ const std::map<std::string, std::array<std::string, 4>> &translations() {
                     at = nl + 1;
                     if (!line.empty() && line.back() == '\r') line.pop_back();
                     if (line.empty() || line[0] == '#') continue;
-                    std::array<std::string, 5> cell;   // English, French, Spanish, German, Italian
+                    std::array<std::string, 6> cell;   // English, French, Spanish, German, Italian, Japanese
                     std::size_t c0 = 0;
-                    for (int k = 0; k < 5; ++k) {
+                    for (int k = 0; k < 6; ++k) {
                         const std::size_t tab = line.find('\t', c0);
                         cell[static_cast<std::size_t>(k)] = line.substr(c0, tab == std::string::npos ? std::string::npos : tab - c0);
                         if (tab == std::string::npos) break;
                         c0 = tab + 1;
                     }
-                    if (!cell[0].empty()) m[cell[0]] = {cell[1], cell[2], cell[3], cell[4]};
+                    if (!cell[0].empty()) m[cell[0]] = {cell[1], cell[2], cell[3], cell[4], cell[5]};
                 }
             }
         return m;
@@ -256,12 +257,15 @@ std::string with_scale(const std::string &file_text, int scale) { return with_li
 std::string with_taa(const std::string &file_text, bool on) { return with_line(file_text, "taa", std::string("taa = ") + (on ? "on" : "off")); }
 std::string with_fps(const std::string &file_text, bool on) { return with_line(file_text, "fps", std::string("fps = ") + (on ? "on" : "off")); }
 std::string with_vram(const std::string &file_text, bool on) { return with_line(file_text, "vram", std::string("vram = ") + (on ? "on" : "off")); }
+std::string with_vsync(const std::string &file_text, bool on) { return with_line(file_text, "vsync", std::string("vsync = ") + (on ? "on" : "off")); }
 std::string with_nintendo(const std::string &file_text, bool on) { return with_line(file_text, "nintendolayout", std::string("nintendo_layout = ") + (on ? "on" : "off")); }
 std::string with_detail(const std::string &file_text, bool on) { return with_line(file_text, "detail", std::string("detail = ") + (on ? "on" : "off")); }
 std::string with_hd_scenery(const std::string &file_text, int pick) { return with_line(file_text, "hdscenery", std::string("hd_scenery = ") + (pick < 0 ? "auto" : pick ? "on" : "off")); }
 std::string with_fps60(const std::string &file_text, bool on) { return with_line(file_text, "fps60", std::string("fps60 = ") + (on ? "on" : "off")); }
 std::string with_hd_world(const std::string &file_text, bool on) { return with_line(file_text, "hdworld", std::string("hd_world = ") + (on ? "on" : "off")); }
 std::string with_film_hd(const std::string &file_text, bool on) { return with_line(file_text, "filmhd", std::string("film_hd = ") + (on ? "on" : "off")); }
+std::string with_mods(const std::string &file_text, bool on) { return with_line(file_text, "mods", std::string("mods = ") + (on ? "on" : "off")); }
+std::string with_hd_letters(const std::string &file_text, int pick) { return with_line(file_text, "hdletters", std::string("hd_letters = ") + (pick < 0 ? "auto" : pick == 2 ? "slim" : pick ? "on" : "off")); }
 std::string with_deck(const std::string &file_text, bool on) { return with_line(file_text, "preset", std::string("preset = ") + (on ? "deck" : "none")); }
 std::string with_distant(const std::string &file_text, bool smooth) {
     return with_line(file_text, "distanttextures", std::string("distant_textures = ") + (smooth ? "smooth" : "normal"));
@@ -278,14 +282,14 @@ const char *sharp_2d_word(int sharp) {
 }
 
 const char *shape_name(int shape) {
-    static const char *const kNames[kShapeCount] = {"4:3", "16:9", "Stretch to window"};
-    static const char *const kNomes[kShapeCount] = {"4:3", "16:9", "Esticar \xC3\xA0 janela"};
+    static const char *const kNames[kShapeCount] = {"4:3", "16:9", "Stretch to window", "16:10"};
+    static const char *const kNomes[kShapeCount] = {"4:3", "16:9", "Esticar \xC3\xA0 janela", "16:10"};
     const int i = shape >= 0 && shape < kShapeCount ? shape : 0;
     return tr(kNames[i], kNomes[i]);
 }
 
 const char *shape_word(int shape) {
-    static const char *const kWords[kShapeCount] = {"4:3", "16:9", "stretch"};
+    static const char *const kWords[kShapeCount] = {"4:3", "16:9", "stretch", "16:10"};
     return kWords[shape >= 0 && shape < kShapeCount ? shape : 0];
 }
 
@@ -466,12 +470,11 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
             const std::string v = squash(value);
             int found = -1;
             if (v == "4:3" || v == "43" || v == "0" || v == "normal") found = 0;
-            // 16:9 (the widescreen patch) is not offered: a keys.ini from an older RecompLauncher setting that still says 16:9 gets stretch
-            // (2026-12-20, the user); the patch stays reachable for tests with --widescreen
-            else if (v == "16:9" || v == "169" || v == "1" || v == "widescreen" || v == "wide") found = 2;
+            else if (v == "16:9" || v == "169" || v == "1" || v == "widescreen" || v == "wide") found = 1;
             else if (v == "stretch" || v == "2" || v == "fill" || v == "window") found = 2;
-            else if (v == "16:9-bars" || v == "169bars" || v == "3" || v == "16:9bars") found = 2;   // gone (2026-12-18): stretch
-            if (found < 0) bad("shape is 4:3 or stretch, ignored");
+            else if (v == "16:10" || v == "1610") found = 3;
+            else if (v == "16:9-bars" || v == "169bars" || v == "3" || v == "16:9bars") found = 1;   // gone (2026-12-18)
+            if (found < 0) bad("shape is 4:3, 16:9, 16:10 or stretch, ignored");
             else config.shape = found;
             continue;
         }
@@ -527,11 +530,34 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
             else bad("vram is on or off, ignored");
             continue;
         }
+        if (name == "vsync") {
+            const std::string v = squash(value);
+            if (v == "on" || v == "1" || v == "yes") config.vsync = 1;
+            else if (v == "off" || v == "0" || v == "no") config.vsync = 0;
+            else bad("vsync is on or off, ignored");
+            continue;
+        }
         if (name == "detail") {
             const std::string v = squash(value);
             if (v == "on" || v == "1" || v == "yes") config.detail = 1;
             else if (v == "off" || v == "0" || v == "no") config.detail = 0;
             else bad("detail is on or off, ignored");
+            continue;
+        }
+        if (name == "mods") {
+            const std::string v = squash(value);
+            if (v == "on" || v == "1" || v == "yes") config.mods = 1;
+            else if (v == "off" || v == "0" || v == "no") config.mods = 0;
+            else bad("mods is on or off, ignored");
+            continue;
+        }
+        if (name == "hdletters") {
+            const std::string v = squash(value);
+            if (v == "on" || v == "1" || v == "yes") config.hd_letters = 1;
+            else if (v == "off" || v == "0" || v == "no") config.hd_letters = 0;
+            else if (v == "slim") config.hd_letters = 2;
+            else if (v == "auto") config.hd_letters = -1;
+            else bad("hd_letters is auto, on, slim or off, ignored");
             continue;
         }
         if (name == "fps60" || name == "filmhd" || name == "hdworld") {
@@ -618,6 +644,7 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
         }
         if (name.rfind("cheat", 0) == 0) continue;   // cheat_<name> = on / off: the launchers' Cheats (they pass them to the game, PS2_CHEATS)
         if (name == "albhedsubtitles") continue;   // the launchers' Al Bhed option (they pass it to the game, PS2_HOST_FLAG1)
+        if (name == "japanesevoices") continue;    // the launchers' Voices (they pass it to the game, PS2_VOICES)
         if (name == "filmskip") continue;          // and Skip films (PS2_HOST_FLAG2)
         if (name == "mousespeed") {
             char *tail = nullptr;
@@ -716,9 +743,11 @@ std::string default_file_text() {
         "#   soft_edges    soft, and the jagged stairs along edges are smoothed\n"
         "look = " + std::string(look_word(kDefaultLook)) + "\n"
         "\n# The picture shape (F3 in the game goes through these and writes the choice here):\n"
-        "#   4:3       the console's TV shape, black bars at the sides of a wide window (the default)\n"
+        "#   4:3       the console's TV shape, black bars at the sides of a wide window\n"
+        "#   16:9      the game drawn wider: more of the scenery at the sides, nothing stretched (for a game made ready for it: the default)\n"
+        "#   16:10     the same for a 16:10 screen, as the Steam Deck's and many laptops' (the default on one)\n"
         "#   stretch   the console's picture fills the whole window, whatever its shape\n"
-        "# shape = 4:3\n"
+        "# shape = 16:9\n"
         "\n# The inner resolution: 1, 2, 3 or 4 times the console's (sharper, and more work for the graphics chip). Used when the game\n"
         "# starts; the quick menu (F1) writes it here. The environment variable PS2_SCALE, when it is set, wins over this line.\n"
         "# scale = auto  (by the screen: 2x up to 900 lines, 3x up to 1200, else 4x; at most 2x on a graphics chip inside the processor)\n"
@@ -729,6 +758,9 @@ std::string default_file_text() {
         "\n# Show VRAM: the video memory in use (the game's and the card's), a line in the corner, under the FPS box when that is on.\n"
         "# on or off (the default); the quick menu (F1) and the launcher write it here (21/12: apart from Show FPS).\n"
         "# vram = off\n"
+        "\n# V-Sync: only whole pictures go to the screen, at its refresh, so nothing looks cut when it moves (tearing). off: a little\n"
+        "# less delay. on (the default) or off; the quick menu (F1) and the launcher write it here; used at once.\n"
+        "# vsync = on\n"
         "\n# Texture detail: the last step brings out the detail inside the textures (no halos; a little more work for the graphics\n"
         "# chip). on (the default) or off; the quick menu (F1) and the launcher write it here; used at once.\n"
         "# detail = on\n"
@@ -747,6 +779,13 @@ std::string default_file_text() {
         "\n# HD films: the films made sharper on this PC while they play. on or off (the default). For a dedicated graphics card. The quick menu\n"
         "# (F1) and the launcher write it here; used when the game starts.\n"
         "# film_hd = off\n"
+        "\n# HD letters: the game's letters and numbers drawn again, sharp at 2x and up (a game that comes with them). auto (with any of the HD\n"
+        "# options), on, slim (narrower: the ones of version 1.0.13) or off (the game's own). The quick menu (F1) and the launcher write it\n"
+        "# here; used at once.\n"
+        "# hd_letters = auto\n"
+        "\n# Mods: the pictures of the mods switched on in the launcher's Mods tab, in the place of the game's own. on or off (the default). The quick\n"
+        "# menu (F1, only when the game was started with mods) and the launcher write it here; used at once.\n"
+        "# mods = off\n"
         "\n# 60 FPS: pictures in between the game's own, one for each refresh of a 60 Hz screen; the game itself keeps its speed (50 Hz). on or\n"
         "# off (the default). For a dedicated graphics card. The quick menu (F1) and the launcher write it here; used at once.\n"
         "# fps60 = off\n"
@@ -766,13 +805,24 @@ std::string default_file_text() {
     return t;
 }
 
+// a game where the circle confirms (PS2_CONFIRM=circle, window.cpp): there the keys of "cross" press the circle and those of "circle" the cross, so what confirms and what cancels stays the same
+static bool circle_confirms() {
+    static const bool circle = ps2::os::env("PS2_CONFIRM") == "circle";
+    return circle;
+}
+
 std::string card_text(const Config &c) {
     std::string t = tr("The game window must be in front.\n\n", "A janela do jogo tem de estar \xC3\xA0 frente.\n\n");
     const auto line = [&](const std::string &label, const std::string &keys) { t += label + ":  " + keys + "\n"; };
     line(tr("Move (left stick: up, left, down, right)", "Mover (anal\xC3\xB3gico esquerdo: cima, esquerda, baixo, direita)"), shown(c, LeftUp) + ", " + shown(c, LeftLeft) + ", " + shown(c, LeftDown) + ", " + shown(c, LeftRight));
     line(tr("D-pad (move, menus)", "Direcional (mover, menus)"), shown(c, DpadUp) + ", " + shown(c, DpadDown) + ", " + shown(c, DpadLeft) + ", " + shown(c, DpadRight));
-    line(tr("Cross / A (confirm, talk, examine)", "Cruz / A (confirmar, falar, examinar)"), shown(c, Cross));
-    line(tr("Circle / B (cancel; hold while moving: walk)", "C\xC3\xADrculo / B (cancelar; manter enquanto se move: andar)"), shown(c, Circle));
+    if (circle_confirms()) {
+        line(tr("Circle / B (confirm, talk, examine)", "C\xC3\xADrculo / B (confirmar, falar, examinar)"), shown(c, Cross));
+        line(tr("Cross / A (cancel; hold while moving: walk)", "Cruz / A (cancelar; manter enquanto se move: andar)"), shown(c, Circle));
+    } else {
+        line(tr("Cross / A (confirm, talk, examine)", "Cruz / A (confirmar, falar, examinar)"), shown(c, Cross));
+        line(tr("Circle / B (cancel; hold while moving: walk)", "C\xC3\xADrculo / B (cancelar; manter enquanto se move: andar)"), shown(c, Circle));
+    }
     line(tr("Triangle / Y (menu; in battle: defend)", "Tri\xC3\xA2ngulo / Y (menu; em combate: defender)"), shown(c, Triangle));
     line(tr("Square / X", "Quadrado / X"), shown(c, Square));
     line(tr("L1 / LB, R1 / RB (switch characters)", "L1 / LB, R1 / RB (trocar personagem)"), shown(c, L1) + "; " + shown(c, R1));
@@ -794,6 +844,8 @@ std::string card_text(const Config &c) {
 }
 
 const char *action_label(int action) {
+    if (circle_confirms() && action == Cross) return tr("Circle / B: confirm, talk", "C\xC3\xADrculo / B: confirmar, falar");
+    if (circle_confirms() && action == Circle) return tr("Cross / A: cancel, hold to walk", "Cruz / A: cancelar, manter p/ andar");
     static const char *const labels[kChangeableCount] = {
         "D-pad Up: move, menus", "D-pad Down: move, menus", "D-pad Left: move, menus", "D-pad Right: move, menus",
         "Left stick Up: move", "Left stick Down: move", "Left stick Left: move", "Left stick Right: move",

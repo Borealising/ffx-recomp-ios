@@ -13,7 +13,7 @@ namespace keymap {
 // PS2_LANG (the launcher sets it to its own language) or keys.ini "language". tr(en, pt) picks the text (UTF-8); for French, Spanish
 // and German it looks the English text up in the engine's table (host/lang.inc) and in the game's (PS2_LANG_FILE: lines of English,
 // French, Spanish and German separated by tabs), and keeps the English when neither has it.
-constexpr int kLanguageCount = 6;
+constexpr int kLanguageCount = 7;   // (27/12: Japanese)
 int language();
 bool portuguese();                     // language() == 1
 void set_language(int lang);           // the quick menu's flags (and keys.ini "language"): the menu and the key card change at once
@@ -59,15 +59,18 @@ struct Config {
     int refresh_note = -1;     // the note at the start on a 60 Hz screen with the game at 50 Hz: 0 off (launcher, Advanced), else on
     int fps = -1;              // the speed box (frames a second and time a frame) in the corner: 1 on, 0 off, -1 no line (off)
     int vram = -1;             // the video memory line in the corner (under the speed box when it is on): 1 on, 0 off, -1 no line (off)
+    int vsync = -1;            // whole pictures only on the screen: 1 on, 0 off, -1 no line (on)
     int fullscreen = -1;       // full screen at the start (F11 and the quick menu write it): 1 on, 0 off, -1 when the file has no line (on)
     int sharp_2d = -1;         // how upscaled 2D art is filtered (0 soft, 1 sharp, 2 sharpest) at the next start, -1 when the file has no line
-    int shape = -1;            // the picture shape (F3): 0 4:3, 1 16:9, 2 stretch to the window, 3 16:9 with bars on films and 2D screens; -1 no line
+    int shape = -1;            // the picture shape (F3): 0 4:3, 1 16:9, 2 stretch to the window, 3 16:10; -1 no line
     int language = -1;         // the language of the quick menu and the key card: 0 en, 1 pt, 2 fr, 3 es, 4 de; -1 when the file has no line (PS2_LANG)
     int detail = -1;           // texture detail (the last step sharpens the textures' own detail, blit.wgsl detail_look): 1 on, 0 off, -1 no line (on, since 22/12)
     int hd_scenery = -1;       // the painted scenery made HD on this PC (at the next start): 1 on, 0 off, -1 auto (on unless integrated graphics)
     int fps60 = -1;            // pictures in between the game's own, up to 60 a second (used at once): 1 on, 0 off, -1 no line (off)
     int hd_world = -1;         // the textures of the 3D world made HD on this PC while playing (at the next start): 1 on, 0 off, -1 no line (off)
     int film_hd = -1;          // the films made HD on this PC while they play (at the next start): 1 on, 0 off, -1 no line (off)
+    int mods = -1;             // the mods the player switched on in the launcher (PS2_MODS), shown at once: 1 on, 0 off, -1 nothing said (off: the launcher starts the game without them)
+    int hd_letters = -1;       // the game's letters drawn again (a game that comes with them), used at once: 1 on, 2 in their other design (slim), 0 off, -1 auto (with any of the HD options)
     int deck = -1;             // the Steam Deck preset is the one chosen ('preset = deck'): 1 yes, 0 no, -1 no line (yes on a Steam Deck)
     int distant = -1;          // distant textures smoothed (gs.wgsl MIN_FILTER, at the next start): 1 smooth, 0 normal, -1 no line (normal)
     int icons = -1;            // the button icons of the game's prompts: 0 PlayStation, 1 Xbox, 2 Nintendo, 3 the keyboard's keys, -1 auto (what is being played with: the controller's kind, or the keyboard)
@@ -95,6 +98,7 @@ std::string with_speed(const std::string &file_text, int speed);
 std::string with_fullscreen(const std::string &file_text, bool on);
 std::string with_fps(const std::string &file_text, bool on);
 std::string with_vram(const std::string &file_text, bool on);
+std::string with_vsync(const std::string &file_text, bool on);
 // the 'detail' line (texture detail, used at once) and the 'distant_textures' line (smooth or normal, used at the next start)
 std::string with_detail(const std::string &file_text, bool on);
 std::string with_nintendo(const std::string &file_text, bool on);  // the 'nintendo_layout' line
@@ -103,6 +107,8 @@ std::string with_hd_scenery(const std::string &file_text, int pick);
 std::string with_fps60(const std::string &file_text, bool on);     // the 'fps60' line (60 FPS, used at once)
 std::string with_hd_world(const std::string &file_text, bool on);  // the 'hd_world' line (HD 3D world, used at the next start)
 std::string with_film_hd(const std::string &file_text, bool on);   // the 'film_hd' line (HD films, used at the next start)
+std::string with_mods(const std::string &file_text, bool on);   // the 'mods' line (the pictures of the mods shown, used at once)
+std::string with_hd_letters(const std::string &file_text, int pick);   // the 'hd_letters' line (HD letters, used at once): 1 on, 2 slim, 0 off, -1 auto
 std::string with_deck(const std::string &file_text, bool on);      // the 'preset' line: deck, or none (the other presets are what the lines of the picture say)
 // any "name = value" line (the game options of the quick menu: "cheat_ap2 = on", "albhed_subtitles = off"), the name compared squashed
 std::string with_setting(const std::string &file_text, const std::string &name, const std::string &value);
@@ -117,10 +123,11 @@ std::string key_label(int input);
 // the same for the 'sharp_2d' line (the quick menu's 2D art filter, used when the game starts the next time)
 std::string with_sharp_2d(const std::string &file_text, int sharp);
 const char *sharp_2d_word(int sharp);  // "soft", "sharp", "sharpest"
-// The picture shapes F3 goes through: the console's 4:3, 16:9 (for a game with a widescreen patch, or stretched), or the whole window.
-constexpr int kShapeCount = 3;   // 4:3, 16:9 (widescreen patch: in the works, not offered; keys.ini 16:9 still reaches it), stretch
-const char *shape_name(int shape);  // "4:3", "16:9", "Stretch to window"
-const char *shape_word(int shape);  // the word written in keys.ini: 4:3, 16:9, stretch
+// The picture shapes F3 goes through: the console's 4:3, 16:9 and 16:10 (drawn wider, for a game with a widescreen patch; else stretched to it), or the whole window.
+constexpr int kShapeCount = 4;   // 4:3, 16:9, stretch, 16:10
+constexpr int kShapeOrder[kShapeCount] = {0, 1, 3, 2};   // as F3 and the menus go through them
+const char *shape_name(int shape);  // "4:3", "16:9", "Stretch to window", "16:10"
+const char *shape_word(int shape);  // the word written in keys.ini: 4:3, 16:9, stretch, 16:10
 // the same for the 'shape' line (F3 and the quick menu write it; used at once)
 std::string with_shape(const std::string &file_text, int shape);
 

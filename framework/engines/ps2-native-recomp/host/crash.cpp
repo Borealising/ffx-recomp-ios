@@ -827,6 +827,10 @@ DWORD WINAPI helper(void *) {
         if (WaitForSingleObject(s.ask, INFINITE) != WAIT_OBJECT_0) return 0;
         write_on_this_thread();
         SetEvent(s.done);
+        // The report is written: the program ends now, and nothing may keep it (a frozen window that has to be closed by hand). Windows gets some seconds for its
+        // own report first, which stops every thread, this one too, while it works.
+        Sleep(8000);
+        TerminateProcess(GetCurrentProcess(), 3);
     }
 }
 
@@ -860,6 +864,9 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS *info) {
     s.context = *info->ContextRecord;
     s.skip = 0;
     run(s.stopped ? "the program stopped: " : "the program crashed: ");
+    // A C++ exception nobody caught: Windows would unwind this thread's stack before it ends the program, and a destructor on the way may wait for a thread that
+    // waits for this one (the window's thread joins the emulation there, which waits for its picture to be drawn). End here, as after abort().
+    if (s.stopped) TerminateProcess(GetCurrentProcess(), 3);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 

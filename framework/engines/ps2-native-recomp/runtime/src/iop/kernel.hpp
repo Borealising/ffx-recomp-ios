@@ -98,6 +98,7 @@ void free(std::uint32_t address);
 std::uint32_t free_total();
 std::uint32_t free_max();
 std::uint32_t kernel_alloc(std::uint32_t size);
+std::uint32_t room(std::uint32_t address);   // from there to the end of the piece of memory it is in (0: in none)
 std::uint32_t hle_stub(const HleFunction &function);
 void move_hle_stubs(const std::vector<std::pair<std::uint32_t, std::uint32_t>> &moves);  // state loading only: see sif.cpp
 void plan_io_stubs(std::vector<std::pair<std::uint32_t, std::uint32_t>> &moves, std::uint32_t first);  // ditto: see io.cpp

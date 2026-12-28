@@ -475,6 +475,14 @@ std::uint32_t alloc(std::uint32_t size, int mode, std::uint32_t at) {
 
 void free(std::uint32_t address) { g_used.erase(phys(address)); }
 
+std::uint32_t room(std::uint32_t address) {
+    const std::uint32_t at = phys(address);
+    auto it = g_used.upper_bound(at);
+    if (it == g_used.begin()) return 0;
+    --it;
+    return it->first + it->second > at ? it->first + it->second - at : 0;
+}
+
 std::uint32_t free_total() {
     std::uint32_t used = 0;
     for (const auto &[a, s] : g_used) used += s;

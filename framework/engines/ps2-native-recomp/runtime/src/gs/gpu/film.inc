@@ -507,8 +507,8 @@ fn was(p: vec2<f32>) -> f32 {
     return mix(mix(at(t.old, x, y), at(t.old, x + 1, y), a.x), mix(at(t.old, x, y + 1), at(t.old, x + 1, y + 1), a.x), a.y);
 }
 var<private> p_: array<f32, 64>;
-var<private> dx: array<f32, 64>;
-var<private> dy: array<f32, 64>;
+var<private> slope_x: array<f32, 64>;   // (not dx: Direct3D's compiler, DXC, has a namespace of that name)
+var<private> slope_y: array<f32, 64>;
 fn off(o: vec2<f32>, v: vec2<f32>) -> f32 {   // how badly the patch at o fits v further on in the picture before (its mean does not count: a light that grows)
     var s = 0.0; var q = 0.0;
     for (var k = 0u; k < 64u; k = k + 1u) { let d = was(o + vec2<f32>(f32(k & 7u), f32(k >> 3u)) + v) - p_[k]; s = s + d; q = q + d * d; }
@@ -522,8 +522,8 @@ fn search(@builtin(global_invocation_id) g: vec3<u32>) {
     var a = 0.0; var b = 0.0; var c = 0.0;
     for (var k = 0; k < 64; k = k + 1) {
         let x = x0 + (k & 7); let y = y0 + (k >> 3u);
-        p_[k] = at(t.now, x, y); dx[k] = (at(t.now, x + 1, y) - at(t.now, x - 1, y)) * 0.5; dy[k] = (at(t.now, x, y + 1) - at(t.now, x, y - 1)) * 0.5;
-        a = a + dx[k] * dx[k]; b = b + dx[k] * dy[k]; c = c + dy[k] * dy[k];
+        p_[k] = at(t.now, x, y); slope_x[k] = (at(t.now, x + 1, y) - at(t.now, x - 1, y)) * 0.5; slope_y[k] = (at(t.now, x, y + 1) - at(t.now, x, y - 1)) * 0.5;
+        a = a + slope_x[k] * slope_x[k]; b = b + slope_x[k] * slope_y[k]; c = c + slope_y[k] * slope_y[k];
     }
     var v = vec2<f32>(); var best = off(o, v);
     if (t.coarse != 0xFFFFFFFFu) {
@@ -538,7 +538,7 @@ fn search(@builtin(global_invocation_id) g: vec3<u32>) {
         var m = 0.0; var d: array<f32, 64>;
         for (var k = 0u; k < 64u; k = k + 1u) { d[k] = was(o + vec2<f32>(f32(k & 7u), f32(k >> 3u)) + v) - p_[k]; m = m + d[k]; }
         m = m / 64.0 * 0.75; var gx = 0.0; var gy = 0.0;
-        for (var k = 0u; k < 64u; k = k + 1u) { gx = gx + dx[k] * (d[k] - m); gy = gy + dy[k] * (d[k] - m); }
+        for (var k = 0u; k < 64u; k = k + 1u) { gx = gx + slope_x[k] * (d[k] - m); gy = gy + slope_y[k] * (d[k] - m); }
         gx = gx + hold * (v.x - start.x); gy = gy + hold * (v.y - start.y);
         let step = vec2<f32>((c + hold) * gx - b * gy, (a + hold) * gy - b * gx) / det;
         v = v - step; if (dot(step, step) < 0.0004) { break; }

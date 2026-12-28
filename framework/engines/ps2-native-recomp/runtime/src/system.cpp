@@ -54,6 +54,7 @@
 #include <deque>
 #include <initializer_list>
 #include <map>
+#include <set>
 #include <mutex>
 #include <algorithm>
 #include <sstream>
@@ -69,6 +70,66 @@ void film_tick();   // iop/cdvdfsv.cpp: PS2_FILM_SKIP_AT (tests of the film skip
 
 Cpu g_cpu;
 Options g_options;
+
+// Mending the game's own data (PS2_FIXES_FILE): some words of a file the game has just loaded, changed in memory before it uses them. For a bug in the data of one edition that a later edition corrected
+// (Final Fantasy X International, SLPS-25088: the scene of Dark Valefor could stop for good). Nothing is written unless the data is the one the fix is for, word by word. All numbers in hex:
+//   fix <name> at <address> <register>   the place in the program ("<address> hook" in toggles.txt), and the register that holds the address of the data there
+//   when u8|u16|u32 <address> from <n>   only while the game's value there is at least n (all the "when" lines count)
+//   when u8|u16|u32 <address> without <bits>
+//   is <offset> <word>                   what the data must hold
+//   word <offset> <old> <new>
+namespace fixes {
+struct When { std::uint32_t size, address, value; bool bits; };
+struct Word { std::uint32_t offset, old, now; };
+struct Fix { std::string name; std::uint32_t pc = 0, reg = 0; std::vector<When> when; std::vector<Word> words; };
+std::uint32_t get(std::uint32_t a, std::uint32_t size) {
+    std::uint32_t v = 0;
+    if (a <= kRamSize - size) std::memcpy(&v, g_ram + a, size);
+    return v;
+}
+const std::vector<Fix> &all() {
+    static const std::vector<Fix> list = [] {
+        static const char *const kRegs[32] = {"zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7",
+                                              "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp", "fp", "ra"};
+        std::vector<Fix> out;
+        const std::string path = os::env("PS2_FIXES_FILE");
+        if (path.empty()) return out;
+        std::ifstream in(os::path(path));
+        const auto hex = [](const std::string &t) { return static_cast<std::uint32_t>(std::strtoul(t.c_str(), nullptr, 16)); };
+        for (std::string text; std::getline(in, text);) {
+            std::istringstream fields(text.substr(0, text.find('#')));
+            std::vector<std::string> w;
+            for (std::string t; fields >> t;) w.push_back(t);
+            if (w.size() == 5 && w[0] == "fix" && w[2] == "at") {
+                Fix f;
+                f.name = w[1], f.pc = hex(w[3]);
+                for (std::uint32_t r = 0; r < 32; ++r) if (w[4] == kRegs[r]) f.reg = r;
+                out.push_back(f);
+            } else if (out.empty()) continue;
+            else if (w.size() == 5 && w[0] == "when" && (w[3] == "from" || w[3] == "without"))
+                out.back().when.push_back({w[1] == "u8" ? 1u : w[1] == "u16" ? 2u : 4u, hex(w[2]), hex(w[4]), w[3] == "without"});
+            else if (w.size() == 3 && w[0] == "is") out.back().words.push_back({hex(w[1]), hex(w[2]), hex(w[2])});
+            else if (w.size() == 4 && w[0] == "word") out.back().words.push_back({hex(w[1]), hex(w[2]), hex(w[3])});
+        }
+        std::fprintf(stderr, "[fixes] %zu from %s\n", out.size(), path.c_str());
+        return out;
+    }();
+    return list;
+}
+bool at(Cpu &c, std::uint32_t pc) {
+    bool ours = false;
+    for (const Fix &f : all()) {
+        if (f.pc != pc) continue;
+        ours = true;
+        const std::uint32_t base = c.r[f.reg].w[0] & 0x1FFFFFFFu;
+        if (base >= kRamSize || !std::all_of(f.words.begin(), f.words.end(), [&](const Word &w) { return base + w.offset + 4 <= kRamSize && get(base + w.offset, 4) == w.old; })) continue;
+        if (!std::all_of(f.when.begin(), f.when.end(), [](const When &w) { const std::uint32_t v = get(w.address, w.size); return w.bits ? !(v & w.value) : v >= w.value; })) continue;
+        for (const Word &w : f.words) if (w.old != w.now) std::memcpy(g_ram + base + w.offset, &w.now, 4);
+        std::fprintf(stderr, "[fixes] %s: the game's data mended at frame %llu\n", f.name.c_str(), static_cast<unsigned long long>(frame_count()));
+    }
+    return ours;
+}
+}
 
 bool frame_capture_requested(std::uint64_t frame) {
     if (g_options.frame_every && frame % g_options.frame_every == 0) return true;
@@ -315,13 +376,185 @@ void time_frames() {
 
 // Host flags the translation can test (eerecomp --toggles, a COND_ADDRESS of kHostFlags + 2*n): halfwords in the kernel's part of
 // memory, between its syscall table (0x1800) and the bottom of its stack (0x80000 down), which the game cannot use. Written at boot
-// and every frame, so an option changed in the menu takes effect on the next picture. Flag 0: the picture is 16:9 or stretched (a
+// and every frame, so an option changed in the menu takes effect on the next picture. Flag 0: the picture is wide, 1 in 16:9 and 2 in 16:10 (a
 // game's widescreen patch, switched by the picture shape).
 constexpr std::uint32_t kHostFlags = 0x00010000u;
-std::atomic<bool> g_host_flags[4] = {false, [] { const char *v = std::getenv("PS2_HOST_FLAG1"); return v && *v && *v != '0'; }(), [] { const char *v = std::getenv("PS2_HOST_FLAG2"); return v && *v && *v != '0'; }(), false};
-std::atomic<bool> g_host_flag_used[4] = {false, true, false, false};  // flags 2 and 3 are written only once something switched them (2, PS2_HOST_FLAG2: Skip films, for the window only)
+std::atomic<bool> g_host_flags[4] = {false, [] { const char *v = std::getenv("PS2_HOST_FLAG1"); return v && *v && *v != '0'; }(), [] { const char *v = std::getenv("PS2_HOST_FLAG2"); return v && *v && *v != '0'; }(), [] { const char *v = std::getenv("PS2_HOST_FLAG3"); return v && *v && *v != '0'; }()};
+std::atomic<bool> g_host_flag_used[4] = {false, true, false, std::getenv("PS2_HOST_FLAG3") != nullptr};  // flags 2 and 3 are written only once something switched them (2, PS2_HOST_FLAG2: Skip films, for the window only)
+// 16:9, what a game needs beyond its switched instructions: PS2_WIDE_RULES=<file> (the game's assets/widescreen/rules.txt). One rule a line, # for
+// a note, numbers as 0x.. or not. They are those of 16:9: in 16:10 the picture goes on beyond the console's by 3/5 of that (51 points at each side, not 85), and
+// a camera takes in 39/35 of what the console's does, not 26/21. Where a third number follows, it is the one for 16:10:
+//   flat   u32 0x3142E0               while this is not 0 the room is a painting (here: the game's camera is held by a picture). A painting is as wide as it was
+//                                     painted: a wider camera finds nothing at its sides, and only makes the people in it thin. In those rooms the game draws
+//                                     as on the console (host flag 0 off), and the picture is cut to 16:9 at the top and the bottom, as the HD Remaster does
+//                                     with its paintings and films (gs.cpp g_flat_of; gpu.cpp crop_film), with the HUD kept whole (gs.cpp wide_hud)
+//   flat   u16 0x3194D0 347           the same, while it is this number (here: the number of the room)
+//   whole  u16 0x3194D0 23 0          while it is this number the room is one picture that has to be seen whole (a logo, the title): it stays in the middle, and its
+//                                     edges go on to the sides of the wide screen, where this much of their light is left (percent)
+//   band   83 222 411 437 88          a band of the picture of the rule above, from its line 83 to the one before 222, goes from side to side of the wide screen,
+//                                     drawn that much wider; what stands into it from above, in its columns 411 to 436 down to line 87, stays as it is
+//   page   u8 0x323950                while this is not 0 a menu is up, a page over the room: not cut, and all its 2D in the middle, with a margin at each side
+//   spread u8 0x326438                while this is not 0 that page goes on beyond the 4:3 picture (the sphere grid), and its windows of the left half go to the
+//                                     left side. In the others what is wholly outside of it is a window waiting for its turn: hidden, as on the console
+//   edge   0x272A5B 8                 plain shapes of a page in this colour (red, green, blue), at least this many lines high, go on to the side of the wide screen
+//                                     they touch: the bars that part a page, not the ones things are written on
+//   camera 0x314300 0x3F4CCCCD 0x3F256A57 0x3F37CB7D   a word of the camera: its value on the console, and in 16:9 (here: its scale across, 0.8 and 0.646; the console's TV gave the
+//                                     416 lines of the picture the height of 448, so 4/3 of its width, 0.6, made the people 7 % too thin)
+//   as_is  2 3 0                      2D the game puts at a place its camera gave (path, primitive, textured or not): not squeezed
+//   hud    u32 0x3249A0               while this is not 0 the HUD of a battle is up. Squeezed around the middle like the rest of the 2D it would leave a gap at
+//                                     each side: its groups go to the sides of the wide screen instead, as in the HD Remaster, by the places the game itself
+//                                     reads (the two rules below, and instructions switched by host flag 4, the halfword at 00010008)
+//   place  hud s16 0x324300 45 -40    one of those places: on the console, and at the side of the wide screen. The first tells whether they have moved
+//   windows 0x3249C0 0xCC 8 1 -85 0x56 0x6C 0x70 0x74   windows keep the place they were opened at: where they are, the size of one, how many, which of its bytes
+//                                     is not 0 while it is open, how far they move, and its x's. An open one moves when the places change
+//   place  page s32 0x4F43EC 0x43800000 0x43B00000 0x43A00000   the same, while the picture is wide and a menu is up
+//   corner 36 20                      the small map, and what else the game draws on path 3 through a scissor of its own near a side of the picture, goes to that
+//                                     side of the wide screen: this many points further in, and further down (up), than on the console (gs.cpp wide_hud)
+//   frames 0x690270 0x40 -85 bnormal  pictures of the game's layout file, by name: how far they move. The word at 0x690270 says where the file is, and its 16
+//                                     lists of names start 0x40 into it (the list: the letters of the name XORed, & 15)
+struct WideRules {
+    struct Word { int bytes = 0; std::uint32_t at = 0, is = 0; bool equal = false; int light = 0, band = 0; };   // equal: while it is `is`, else while it is not 0
+    // `is`: on the console, in 16:9, in 16:10
+    struct Camera { std::uint32_t at = 0, is[3] = {}; };
+    struct Place { std::uint32_t at = 0; int is[3] = {}; bool word = false, hud = false; };   // hud: battles; else menus
+    struct Frames { std::uint32_t file = 0, lists = 0; int is[3] = {}; std::vector<std::string> names; };
+    struct Windows { std::uint32_t at = 0, size = 0, count = 0, open = 0; int is[3] = {}; std::vector<std::uint32_t> x; };
+    static int ten(int console, int wide) { return console + (wide - console) * 3 / 5; }
+    Word page, spread, hud, map;
+    std::vector<Word> flat, whole;
+    std::vector<Place> places;
+    std::vector<Frames> frames;
+    std::vector<Windows> windows;
+    std::vector<Camera> cameras;
+    WideRules() {
+        const std::string path = os::env("PS2_WIDE_RULES");
+        if (path.empty()) return;
+        std::ifstream in(os::path(path));
+        std::string line, what, kind, number;
+        const auto next = [&](std::istringstream &rest, std::uint32_t &v) { return rest >> number ? (v = static_cast<std::uint32_t>(std::strtoll(number.c_str(), nullptr, 0)), true) : false; };
+        const auto word = [&](std::istringstream &rest) {
+            Word w;
+            if (rest >> kind && next(rest, w.at)) w.bytes = kind == "u8" ? 1 : kind == "u16" ? 2 : kind == "u32" ? 4 : 0;
+            std::uint32_t light = 0;
+            if (next(rest, w.is)) w.equal = true;
+            if (next(rest, light)) w.light = static_cast<int>(std::min(light, 100u));
+            return w;
+        };
+        while (std::getline(in, line)) {
+            std::istringstream rest(line.substr(0, line.find('#')));
+            std::uint32_t a = 0, b = 0, c = 0, d = 0, e = 0;
+            if (!(rest >> what)) continue;
+            if (what == "flat") flat.push_back(word(rest));
+            else if (what == "whole") whole.push_back(word(rest));
+            else if (what == "band" && !whole.empty() && next(rest, a) && next(rest, b)) {
+                std::uint32_t is[3] = {};
+                for (std::uint32_t &v : is) if (!next(rest, v)) break;
+                whole.back().band = gs::wide_band(static_cast<int>(a), static_cast<int>(b), static_cast<int>(is[0]), static_cast<int>(is[1]), static_cast<int>(is[2]));
+            }
+            else if (what == "edge" && next(rest, a)) gs::wide_edge(a, next(rest, b) ? b : 0u);
+            else if (what == "page") page = word(rest);
+            else if (what == "spread") spread = word(rest);
+            else if (what == "map") map = word(rest);
+            else if (what == "fill" && next(rest, a)) gs::wide_fill(a);
+            else if (what == "gather" && next(rest, a)) {
+                std::uint32_t is[4] = {};
+                for (std::uint32_t &v : is) if (!next(rest, v)) break;
+                const int from[2] = {static_cast<int>(is[0]), static_cast<int>(is[2])}, to[2] = {static_cast<int>(is[1]), static_cast<int>(is[3])};
+                gs::wide_gather(a, from, to);
+            }
+            else if (what == "camera" && next(rest, a) && next(rest, b) && next(rest, c)) cameras.push_back({a, {b, c, next(rest, d) ? d : std::bit_cast<std::uint32_t>(std::bit_cast<float>(b) * 35.0f / 39.0f)}});
+            else if (what == "as_is" && next(rest, a) && next(rest, b) && next(rest, c)) gs::wide_as_is(a, b, c != 0);
+            else if (what == "hud") hud = word(rest);
+            else if (what == "corner" && next(rest, a) && next(rest, b)) gs::wide_corner(static_cast<int>(a), static_cast<int>(b));
+            else if (what == "place" && rest >> what >> kind && next(rest, a) && next(rest, b) && next(rest, c)) {
+                const int console = static_cast<int>(b), wide = static_cast<int>(c);
+                places.push_back({a, {console, wide, next(rest, d) ? static_cast<int>(d) : ten(console, wide)}, kind == "s32", what == "hud"});
+            }
+            else if (what == "frames" && next(rest, a) && next(rest, b) && next(rest, c)) {
+                Frames f{a, b, {0, static_cast<int>(c), ten(0, static_cast<int>(c))}, {}};
+                while (rest >> number) f.names.push_back(number);
+                frames.push_back(f);
+            } else if (what == "windows" && next(rest, a) && next(rest, b) && next(rest, c) && next(rest, d) && next(rest, e)) {
+                Windows w{a, b, c, d, {0, static_cast<int>(e), ten(0, static_cast<int>(e))}, {}};
+                while (next(rest, a)) w.x.push_back(a);
+                windows.push_back(w);
+            }
+        }
+        std::fprintf(stderr, "[wide] %s: %zu cameras, %zu places of the HUD\n", path.c_str(), cameras.size(), places.size() + frames.size() + windows.size());
+    }
+    static bool read(const Word &w) {
+        const std::uint32_t v = w.bytes == 1 ? ld8(w.at) : w.bytes == 2 ? ld16(w.at) : w.bytes == 4 ? ld32(w.at) : 0u;
+        return w.bytes && (w.equal ? v == w.is : v != 0);
+    }
+    // Where a name of the layout file has its entry: name, shapes, and how far it is moved, x and y (0: not in the file, or no file yet)
+    static std::uint32_t entry(std::uint32_t file, std::uint32_t lists, const std::string &name) {
+        const auto inside = [](std::uint32_t at, std::uint32_t bytes) { return at >= 0x100000u && at < kRamSize - bytes; };
+        unsigned h = 0;
+        for (const char c : name) h ^= static_cast<unsigned char>(c);
+        if (!inside(file + lists, 64)) return 0;
+        const std::uint32_t list = ld32(file + lists + 4u * (h & 15u));
+        if (!list || !inside(file + list, 4)) return 0;
+        std::uint32_t n = ld32(file + list);
+        for (std::uint32_t e = file + list + 4; n && n < 256; --n, e += 12) {
+            if (!inside(e, 12)) return 0;
+            const std::uint32_t text = file + ld32(e);
+            bool same = inside(text, static_cast<std::uint32_t>(name.size()) + 1);
+            for (std::uint32_t i = 0; same && i <= name.size(); ++i) same = ld8(text + i) == (i < name.size() ? static_cast<unsigned char>(name[i]) : 0u);
+            if (same) return e;
+        }
+        return 0;
+    }
+    // Every picture: the table is filled again when a battle starts, and the file is loaded then. hud, pages: the shape their places are for (0 the console's, 1 16:9,
+    // 2 16:10). What is there tells the shape it was for: that changes while the game runs (F3), and a state can be from another one
+    void put(int hud, bool up, int pages) const {
+        const auto shape_of = [](int v, const int (&is)[3]) { return v == is[0] ? 0 : v == is[1] ? 1 : v == is[2] ? 2 : -1; };
+        const auto set = [&](std::uint32_t at, const int (&is)[3], int to) {
+            const int v = static_cast<std::int16_t>(ld16(at));
+            if (v != is[to] && shape_of(v, is) >= 0) st16(at, static_cast<std::uint32_t>(is[to]) & 0xFFFFu);
+        };
+        for (const Place &p : places)
+            if (p.hud) {   // the first of the HUD's
+                const int was = shape_of(static_cast<std::int16_t>(ld16(p.at)), p.is);
+                if (was < 0 || was == hud) break;
+                for (const Windows &w : windows)
+                    for (std::uint32_t n = 0, at = w.at; n < w.count; ++n, at += w.size)
+                        if (ld8(at + w.open))
+                            for (const std::uint32_t x : w.x) st16(at + x, (ld16(at + x) + static_cast<std::uint32_t>(w.is[hud] - w.is[was])) & 0xFFFFu);
+                break;
+            }
+        for (const Place &p : places) {
+            const int to = p.hud ? hud : pages;
+            if (!p.word) set(p.at, p.is, to);
+            else if (const int v = static_cast<int>(ld32(p.at)); v != p.is[to] && shape_of(v, p.is) >= 0) st32(p.at, static_cast<std::uint32_t>(p.is[to]));
+        }
+        if (up)
+            for (const Frames &f : frames)
+                for (const std::string &name : f.names)
+                    if (const std::uint32_t e = entry(ld32(f.file), f.lists, name)) set(e + 8, f.is, hud);
+    }
+};
+
 void write_host_flags() {
-    st16(kHostFlags, g_options.widescreen && !g_options.stretch ? 1u : 0u);   // stretch: the console's own picture, stretched
+    static const WideRules rules;
+    const bool wide = g_options.widescreen && !g_options.stretch;   // stretch: the console's own picture, stretched
+    const int shape = !wide ? 0 : g_options.wide_10 ? 2 : 1;
+    const bool painting = wide && std::any_of(rules.flat.begin(), rules.flat.end(), WideRules::read), page = wide && WideRules::read(rules.page), up = WideRules::read(rules.hud);
+    int light = -1, band = 0;   // a room that is one picture, seen whole
+    for (const WideRules::Word &w : rules.whole) if (wide && !page && WideRules::read(w)) light = w.light, band = w.band;
+    const int scene = painting ? 0 : shape;
+    st16(kHostFlags, static_cast<std::uint32_t>(scene));
+    // The switched instructions give the cameras their shape when a room starts, before it is known to be a painting; a state can be from another shape too
+    for (const WideRules::Camera &c : rules.cameras)
+        if (const std::uint32_t is = ld32(c.at), asks = c.is[scene]; is != asks && (is == c.is[0] || is == c.is[1] || is == c.is[2])) st32(c.at, asks);
+    static bool behind = false;   // the room a menu was opened over is a painting
+    if (!page) behind = painting;
+    static int map = 0;   // the room is a map, or was until a moment ago: its number changes when it is left, and its last picture fades for half a second more
+    map = WideRules::read(rules.map) ? 45 : std::max(0, map - 1);
+    gs::set_wide_scene(painting && !page, page, page && WideRules::read(rules.spread), painting || behind, light, wide && !page && map > 0, band);
+    const bool sides = wide && up && !painting;   // the HUD of a battle
+    if (!rules.places.empty()) rules.put(sides ? shape : 0, up, page ? shape : 0);
+    st16(kHostFlags + 8u, sides ? static_cast<std::uint32_t>(shape) : 0u);
+    st16(kHostFlags + 10u, static_cast<std::uint32_t>(shape));   // the picture's shape, paintings too
     // flag 1, PS2_HOST_FLAG1=1: a game option switched in the translation (Final Fantasy X: Al Bhed subtitles translated, the launcher's
     // option; patches/widescreen.toggles)
     // flags 1..3 can be switched while the game runs (ps2::set_host_flag: the quick menu's Game options)
@@ -416,14 +649,20 @@ void start() {
 //   jump <u8|u16|u32> <address> <n>       this value moving by more than n between two checks means a save was loaded:
 //                                         what fires then (and right after a save state) is sent as "earlier", the player already had it
 //   <cond> = <u8|u16|u32> <address>[..<end>] [&<mask>] <==|!=|>=|<=|>|<> <value>   (numbers in decimal or 0x hex; with ..<end>
-//            the condition holds when it holds at any address from <address> up to <end>, in steps of the size)
+//            the condition holds when it holds at any address from <address> up to <end>, in steps of the size, or of <step> with ..<end>/<step>)
+//            [<pointer>]+<address>...: counted from where the game's own pointer there leads (a table that lies elsewhere in each place of the game); 0 there: it does not hold
 //            or <u8|u16|u32> <address> [&<mask>] rises: holds when the value went up since the last check while playing (a count of
 //            wins, say: fires live at each new one, as the HD Remaster gives its trophy at every win); a value that changes with a
 //            loaded save or state is only taken in, never fired (another rule for the same event gives what the save already had)
+//   all <name> [moments <event>...] [without <event>...]   fires <name> when every other event of the file has been seen (the platinum): in this save, in another
+//                                         one or in an earlier session. What was seen is kept in the file PS2_ACH_SEEN names, a name a line, in runs from RecompLauncher only
+//                                         (what fires elsewhere counts for nobody). without: not needed. moments: not kept by a save (a finished game, one big hit). Once it has been
+//                                         given, a later session gives it again as it does all the others: when the save has everything but the moments
 // Checked twice a second. With events the launcher gives the player what a loaded save already has, which memory rules can't.
 namespace events {
 struct Cond {
     std::uint32_t size = 0, address = 0, end = 0, mask = 0xFFFFFFFFu, value = 0;
+    std::uint32_t pointer = 0, step = 0;   // (step 0: the size)
     int op = 0;  // 0 ==, 1 !=, 2 >=, 3 <=, 4 >, 5 <, 6 rises
     std::uint32_t last = 0;   // rises: the value at the last check
     bool seen = false;        //        and whether there was one
@@ -435,6 +674,62 @@ struct Rule {
 };
 std::vector<Rule> g_rules;
 Cond g_gate, g_jump;
+struct Platinum {
+    std::string name, path;                                // (path: PS2_ACH_SEEN)
+    std::set<std::string> needs, moments, here;            // here: seen in this session
+    std::map<std::string, bool> seen;                      // seen ever; false: only in a run that counts as casual
+    bool fired = false, ranked = false, keeps = false;     // given in this session, as casual or not at all; as Ranked
+} g_platinum;
+bool g_run_casual = false;                                 // (rl_ach_casual was called)
+void platinum_ready() {
+    Platinum &g = g_platinum;
+    if (g.name.empty()) return;
+    const std::set<std::string> without = std::move(g.needs);
+    g.needs.clear();
+    for (const Rule &r : g_rules)
+        if (!without.count(r.name)) g.needs.insert(r.name);
+    g.path = os::env("PS2_ACH_SEEN"), g.keeps = !g.path.empty() && (rl_ach_connected() || !os::env("RL_SESSION").empty() || os::env("PS2_ACH_SEEN_TEST") == "1");
+    if (g.path.empty()) return;
+    std::ifstream in(os::path(g.path));
+    for (std::string line; std::getline(in, line);) {
+        while (!line.empty() && static_cast<unsigned char>(line.back()) <= ' ') line.pop_back();
+        const std::size_t space = line.find(' ');
+        const std::string name = line.substr(0, space);
+        if (g.needs.count(name) || name == g.name) g.seen[name] = space == std::string::npos;   // (the last line of a name counts)
+    }
+}
+// clean: false when the run was casual as it happened. (What a save already has says nothing of how it was done, and leaves what is known as it is.)
+void platinum_seen(const std::string &name, bool earlier, bool clean) {
+    Platinum &g = g_platinum;
+    if (g.name.empty() || (!g.needs.count(name) && name != g.name)) return;
+    g.here.insert(name);
+    const auto it = g.seen.find(name);
+    if (it != g.seen.end() && (it->second || earlier || !clean)) return;
+    g.seen[name] = clean;
+    if (!g.keeps) return;
+    if (std::FILE *f = os::open(g.path, "ab")) std::fprintf(f, clean ? "%s\n" : "%s casual\n", name.c_str()), std::fclose(f);
+}
+// After a check in which something fired: has everything been seen? It is Ranked when it comes live, in a run that is, and nothing of the rest was only done in a casual one.
+void platinum_check(bool earlier) {
+    Platinum &g = g_platinum;
+    if (g.name.empty() || g.needs.empty() || g.ranked) return;
+    bool clean = true, all_here = true;
+    for (const std::string &n : g.needs) {
+        const auto it = g.seen.find(n);
+        if (it == g.seen.end()) return;
+        clean = clean && it->second, all_here = all_here && (g.here.count(n) || g.moments.count(n));
+    }
+    const bool ranked = clean && !earlier && !g_run_casual;
+    const auto own = g.seen.find(g.name);
+    if (own != g.seen.end() && !(ranked && !own->second) && (g.fired || !all_here)) return;   // (given before: once more as the others are, or now as Ranked)
+    if (!ranked && g.fired) return;
+    if (ranked) rl_ach_event(g.name.c_str());
+    else rl_ach_event_earlier(g.name.c_str());
+    g.fired = true, g.ranked = ranked;
+    std::fprintf(stderr, "[achievements] event %s%s: all %zu of the others (frame %llu)\n", g.name.c_str(), ranked ? "" : clean ? " (earlier)" : " (casual)", g.needs.size(),
+                 static_cast<unsigned long long>(g_frames));
+    platinum_seen(g.name, false, ranked);
+}
 bool g_has_gate = false, g_has_jump = false, g_have_last = false, g_earlier_next = false;
 std::uint32_t g_jump_by = 0, g_last = 0;
 
@@ -444,7 +739,19 @@ std::uint32_t read(const Cond &c, std::uint32_t address) {
     std::memcpy(&v, g_ram + address, c.size);  // little-endian like the EE
     return v & c.mask;
 }
-std::uint32_t read(const Cond &c) { return read(c, c.address); }
+// Where the addresses of a condition are counted from; false: nowhere now
+bool from(const Cond &c, std::uint32_t &base) {
+    base = 0;
+    if (!c.pointer) return true;
+    if (c.pointer > kRamSize - 4) return false;
+    std::memcpy(&base, g_ram + c.pointer, 4);
+    base &= 0x1FFFFFFFu;
+    return base != 0 && base < kRamSize;
+}
+std::uint32_t read(const Cond &c) {
+    std::uint32_t base = 0;
+    return from(c, base) ? read(c, base + c.address) : 0;
+}
 bool holds_at(const Cond &c, std::uint32_t address) {
     const std::uint32_t v = read(c, address);
     switch (c.op) {
@@ -458,9 +765,11 @@ bool holds_at(const Cond &c, std::uint32_t address) {
     }
 }
 bool holds(const Cond &c) {
-    if (c.end <= c.address) return holds_at(c, c.address);
-    for (std::uint32_t a = c.address; a < c.end; a += c.size)
-        if (holds_at(c, a)) return true;
+    std::uint32_t base = 0;
+    if (!from(c, base)) return false;
+    if (c.end <= c.address) return holds_at(c, base + c.address);
+    for (std::uint32_t a = c.address; a < c.end; a += c.step ? c.step : c.size)
+        if (holds_at(c, base + a)) return true;
     return false;
 }
 bool number(const std::string &t, std::uint32_t &out) {
@@ -476,14 +785,25 @@ bool size_of(const std::string &t, std::uint32_t &out) {
     out = t == "u8" ? 1 : t == "u16" ? 2 : t == "u32" ? 4 : 0;
     return out != 0;
 }
-// reads <size> <address> [&<mask>] <op> <value> from the words at i
+// reads <size> <address> [&<mask>] <op> <value> from the words at i (<address>: number, or number..end, or number..end/step, each of them after [pointer]+)
+bool place(std::string t, Cond &c) {
+    if (!t.empty() && t[0] == '[') {
+        const std::size_t close = t.find("]+");
+        if (close == std::string::npos || !number(t.substr(1, close - 1), c.pointer) || !c.pointer) return false;
+        t.erase(0, close + 2);
+    }
+    const std::size_t dots = t.find("..");
+    if (dots == std::string::npos) return number(t, c.address);
+    std::string end = t.substr(dots + 2);
+    if (const std::size_t slash = end.find('/'); slash != std::string::npos) {
+        if (!number(end.substr(slash + 1), c.step) || !c.step) return false;
+        end.erase(slash);
+    }
+    return number(t.substr(0, dots), c.address) && number(end, c.end);
+}
 bool cond(const std::vector<std::string> &w, std::size_t &i, Cond &c) {
     static const char *ops[] = {"==", "!=", ">=", "<=", ">", "<"};
-    if (i + 1 >= w.size() || !size_of(w[i], c.size)) return false;
-    const std::size_t dots = w[i + 1].find("..");
-    if (dots == std::string::npos ? !number(w[i + 1], c.address)
-                                  : !number(w[i + 1].substr(0, dots), c.address) || !number(w[i + 1].substr(dots + 2), c.end))
-        return false;
+    if (i + 1 >= w.size() || !size_of(w[i], c.size) || !place(w[i + 1], c)) return false;
     i += 2;
     if (i < w.size() && w[i].size() > 1 && w[i][0] == '&') {
         if (!number(w[i].substr(1), c.mask)) return false;
@@ -543,9 +863,20 @@ void load() {
                 ++i;
             }
             if (ok) g_rules.push_back(r);
+        } else if (w[0] == "all" && w.size() >= 2) {
+            g_platinum.name = w[1];
+            std::set<std::string> *to = nullptr;
+            ok = true;
+            for (i = 2; i < w.size(); ++i) {
+                if (w[i] == "moments") to = &g_platinum.moments;
+                else if (w[i] == "without") to = &g_platinum.needs;   // (until platinum_ready)
+                else if (to) to->insert(w[i]);
+                else ok = false;
+            }
         }
         if (!ok) std::fprintf(stderr, "[achievements] event rules line %d not understood: %s\n", n, line.c_str());
     }
+    platinum_ready();
     std::fprintf(stderr, "[achievements] %zu event rules from %s\n", g_rules.size(), path.c_str());
 }
 void state_loaded() { g_earlier_next = true; }
@@ -602,21 +933,30 @@ void ram_find() {
 //         gain: [paid <size> <addr>]: what that other place gathered (a rule above already multiplied it) is not multiplied again when it arrives here; what is still
 //         on its way when that place starts again from less is forgotten
 //         set and copy: [who <size> <addr> <stride> &<mask>]: only the places whose number has a bit of the mask in that third list
+//   rooms <addr>     where the game keeps the address of the file of the room that is loaded (Final Fantasy X: "EV01"), for:
+//   room  <name> <room> <offset> <hash> <bytes>     (these three in hex)
+//         some bytes of the program of a room, while that room is loaded: put there only when what is there has that hash (FNV-1a), so never in another room or another edition. Switched off, what was
+//         there comes back
 namespace cheats {
 struct Cheat {
-    int kind = 0;  // 0 gain, 1 share, 2 set, 3 copy
+    int kind = 0;  // 0 gain, 1 share, 2 set, 3 copy, 4 room
     std::uint32_t from = 0, who_size = 0, who_addr = 0, who_stride = 0, who_mask = 0;
     std::uint32_t paid_size = 0, paid_addr = 0, paid_last = 0;
     std::uint64_t owed = 0;   // of what "paid" gathered: not here yet
     std::uint32_t size = 4, addr = 0, stride = 0, count = 1, pair = 0, times = 1, max = 0xFFFFFFFFu, value = 0;
     bool has_pair = false, or_mask = false, has_if = false;
-    bool display = false;  // "display": changes only what is shown (a game option, not a cheat): the run's achievements stay normal
+    bool display = false;  // "display" (changes only what is shown) or "normal": a game option, not a cheat: the run's achievements stay normal
     std::uint32_t if_size = 1, if_off = 0, if_mask = 0;
+    bool has_off = false;   // "off V [unless SIZE ADDR STRIDE COUNT &MASK]" (a set): what is there once the cheat is switched off, unless one of those has that bit (then it stays as the cheat had it)
+    std::uint32_t off = 0, unless_size = 0, unless_addr = 0, unless_stride = 0, unless_count = 0, unless_mask = 0;
     std::vector<std::uint32_t> last;
     bool seen = false;
     std::string name;
+    std::string room;   // a "room": whose program, what goes there and what was there (addr: the place in the program, value: the hash)
+    std::vector<std::uint8_t> bytes, was;
 };
 std::vector<Cheat> g_cheats;
+std::uint32_t g_rooms = 0;   // "rooms"
 // the names switched on, comma separated: PS2_CHEATS at the start, then what the quick menu switches (set_cheat); g_reload asks the
 // next check to read the rules again
 std::mutex g_list_mutex;
@@ -654,10 +994,20 @@ void load() {
         if (const auto hash = line.find('#'); hash != std::string::npos) line.erase(hash);
         std::istringstream words(line);
         std::vector<std::string> w{std::istream_iterator<std::string>(words), {}};
+        if (w.size() == 2 && w[0] == "rooms") number(w[1], g_rooms);
         if (w.size() < 4) continue;
         if (list.find("," + w[1] + ",") == std::string::npos) continue;
         Cheat c;
         c.name = w[1];
+        if (w[0] == "room" && w.size() == 6 && w[5].size() % 2 == 0) {
+            c.kind = 4, c.room = w[2];
+            c.addr = static_cast<std::uint32_t>(std::strtoul(w[3].c_str(), nullptr, 16)), c.value = static_cast<std::uint32_t>(std::strtoul(w[4].c_str(), nullptr, 16));
+            for (std::size_t i = 0; i < w[5].size(); i += 2) c.bytes.push_back(static_cast<std::uint8_t>(std::strtoul(w[5].substr(i, 2).c_str(), nullptr, 16)));
+            casual = true;
+            g_cheats.push_back(c);
+            if (names.find(w[1]) == std::string::npos) names += (names.empty() ? "" : ", ") + w[1];
+            continue;
+        }
         bool ok = (w[0] == "gain" || w[0] == "share" || w[0] == "set" || w[0] == "copy") && size_of(w[2], c.size) && number(w[3], c.addr);
         c.kind = w[0] == "gain" ? 0 : w[0] == "share" ? 1 : w[0] == "copy" ? 3 : 2;
         for (std::size_t i = 4; ok && i < w.size(); ++i) {
@@ -676,7 +1026,10 @@ void load() {
                 ok = size_of(w[i + 1], c.who_size) && number(w[i + 2], c.who_addr) && number(w[i + 3], c.who_stride) && number(w[i + 4].substr(1), c.who_mask), i += 4;
             else if (k == "|=" && more) ok = number(w[++i], c.value), c.or_mask = true;
             else if (k == "=" && more) ok = number(w[++i], c.value);
-            else if (k == "display") c.display = true;
+            else if (k == "display" || k == "normal") c.display = true;   // (normal: it changes the game as something in it does already: Final Fantasy X's No Encounters)
+            else if (k == "off" && more) ok = number(w[++i], c.off), c.has_off = true;
+            else if (k == "unless" && i + 5 < w.size() && w[i + 5].size() > 1 && w[i + 5][0] == '&')
+                ok = size_of(w[i + 1], c.unless_size) && number(w[i + 2], c.unless_addr) && number(w[i + 3], c.unless_stride) && number(w[i + 4], c.unless_count) && number(w[i + 5].substr(1), c.unless_mask), i += 5;
             else ok = false;
         }
         if (!ok || c.count == 0 || c.count > 64) {
@@ -689,7 +1042,7 @@ void load() {
     }
     if (!g_cheats.empty()) {
         std::fprintf(stderr, "[cheats] on: %s%s\n", names.c_str(), casual ? " (achievements of this run count as casual)" : "");
-        if (casual && !g_casual_told) g_casual_told = true, rl_ach_casual("cheats");
+        if (casual && !g_casual_told) g_casual_told = g_run_casual = true, rl_ach_casual("cheats");
     }
 }
 // the gate of the events failed (a new game, the title screen): the next check only takes the values in
@@ -699,11 +1052,36 @@ void forget() {
     for (Cheat &c : g_cheats) c.seen = false;
     g_open = false;
 }
+// a "room": its place in memory while that room is the one loaded, else null. The file: "EV01", where the program's part starts (+4); there the size of the code (+0), the room's name (+C) and the code (+30)
+std::uint8_t *place(const Cheat &c) {
+    const std::uint32_t file = g_rooms ? get(4, g_rooms) & 0x1FFFFFFFu : 0;
+    if (!file || get(4, file) != 0x31305645u) return nullptr;
+    const std::uint32_t part = file + get(4, file + 4), name = part + get(4, part + 0xC), at = part + get(4, part + 0x30) + c.addr, n = static_cast<std::uint32_t>(c.bytes.size());
+    if (c.addr >= get(4, part) || n > get(4, part) - c.addr || at >= kRamSize || n > kRamSize - at) return nullptr;
+    if (name >= kRamSize || c.room.size() + 1 > kRamSize - name || std::memcmp(g_ram + name, c.room.c_str(), c.room.size() + 1) != 0) return nullptr;
+    return g_ram + at;
+}
+std::uint32_t hash_of(const std::uint8_t *p, std::size_t n) {
+    std::uint32_t h = 2166136261u;
+    for (std::size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 16777619u;
+    return h;
+}
+void keep_room(Cheat &c) {
+    std::uint8_t *const p = place(c);
+    if (!p || std::memcmp(p, c.bytes.data(), c.bytes.size()) == 0 || hash_of(p, c.bytes.size()) != c.value) return;
+    c.was.assign(p, p + c.bytes.size());
+    std::memcpy(p, c.bytes.data(), c.bytes.size());
+    if (g_cheat_log) std::fprintf(stderr, "[cheats] %s: the program of %s changed at %05X (frame %llu)\n", c.name.c_str(), c.room.c_str(), c.addr, static_cast<unsigned long long>(g_frames));
+}
 // what has to stay as it is, or to follow another list: in every frame, because the game may use it right after it changes
 void hold() {
     if (!g_open) return;
     for (Cheat &c : g_cheats) {
         if (c.kind < 2) continue;
+        if (c.kind == 4) {
+            keep_room(c);
+            continue;
+        }
         for (std::uint32_t i = 0; i < c.count; ++i) {
             if (c.who_size && !(get(c.who_size, c.who_addr + i * c.who_stride) & c.who_mask)) continue;
             const std::uint32_t a = c.addr + i * c.stride, v = get(c.size, a), want = c.kind == 3 ? get(c.size, c.from + i * c.stride) : c.or_mask ? (v | c.value) : c.value;
@@ -711,12 +1089,28 @@ void hold() {
         }
     }
 }
+void give_back(const Cheat &c) {   // a set or a room that was switched off
+    if (c.kind == 4) {
+        std::uint8_t *const p = place(c);
+        if (p && c.was.size() == c.bytes.size() && std::memcmp(p, c.bytes.data(), c.bytes.size()) == 0) std::memcpy(p, c.was.data(), c.was.size());
+        return;
+    }
+    for (std::uint32_t i = 0; i < c.unless_count; ++i)
+        if (get(c.unless_size, c.unless_addr + i * c.unless_stride) & c.unless_mask) return;
+    for (std::uint32_t i = 0; i < c.count; ++i) put(c.size, c.addr + i * c.stride, c.off);
+}
 void tick(bool loaded) {
     static bool ready = false;
     if (!ready) ready = true, load();
     if (g_reload.exchange(false)) {
+        const std::vector<Cheat> before = std::move(g_cheats);
         g_cheats.clear();
         load();
+        for (const Cheat &c : before) {
+            if ((c.has_off || c.kind == 4) && std::none_of(g_cheats.begin(), g_cheats.end(), [&](const Cheat &now) { return now.name == c.name; })) give_back(c);
+            for (Cheat &now : g_cheats)
+                if (now.kind == 4 && now.name == c.name && now.room == c.room && now.addr == c.addr) now.was = c.was;   // (still on: what was there is not forgotten)
+        }
         if (g_cheats.empty()) std::fprintf(stderr, "[cheats] none on\n");
     }
     g_open = true;
@@ -813,8 +1207,19 @@ void check() {
         g_have_last = true;
     }
     if (g_has_gate && !holds(g_gate)) {
+        g_earlier_next = earlier && g_has_jump && g_last != 0;   // (a save was loaded at the title: what it has is found when the game goes on, some seconds later. Up to 1.0.13 it was told as if it had just happened)
         cheats::forget();
         return;
+    }
+    {   // PS2_CHEATS_TEST=<frame>:<name>[,<frame>:<name>...] (tests): that cheat switched at that frame, as the quick menu does
+        static std::string left = os::env("PS2_CHEATS_TEST");
+        while (!left.empty() && g_frames >= std::strtoull(left.c_str(), nullptr, 10)) {
+            const std::string one = left.substr(0, left.find(','));
+            left = left.find(',') == std::string::npos ? std::string() : left.substr(left.find(',') + 1);
+            const std::string name = one.substr(one.find(':') + 1);
+            set_cheat_on(name, !cheat_is_on(name));
+            std::fprintf(stderr, "[cheats] test: %s switched at frame %llu\n", name.c_str(), static_cast<unsigned long long>(g_frames));
+        }
     }
     cheats::tick(earlier);
     cheats::hold();
@@ -823,6 +1228,7 @@ void check() {
         return;
     }
     g_earlier_next = false;
+    bool something = false;
     for (Rule &r : g_rules) {
         // rises: compare with the last check (every check, fired or not); after a load only the new value is taken in
         bool rose = true, has_rise = false;
@@ -843,7 +1249,9 @@ void check() {
         else rl_ach_event(r.name.c_str());
         std::fprintf(stderr, "[achievements] event %s%s (frame %llu)\n", r.name.c_str(), earlier ? " (earlier)" : "",
                      static_cast<unsigned long long>(g_frames));
+        platinum_seen(r.name, earlier, earlier || !g_run_casual), something = true;
     }
+    if (something) platinum_check(earlier);
 }
 }  // namespace events
 }  // namespace achievements
@@ -1302,6 +1710,18 @@ namespace {
 constexpr char kStateMagic[8] = {'P', 'S', '2', 'S', 'T', 'A', 'T', 'E'};
 constexpr std::uint32_t kStateVersion = 11;
 
+// The serial of the disc a state was made with ("SCES-50490"), "" when it does not say. boot() leaves the boot program's name in the memory at
+// 0x800, and a state has the memory right after the processor: machine_state() writes the magic, the version, the tag "ee", g_cpu, g_ram.
+// A state is the whole machine, so the same game's disc in another language cannot go on with it: that one has another program and other files.
+constexpr std::size_t kStateArgs = sizeof kStateMagic + sizeof kStateVersion + 8 + sizeof(Cpu) + 0x800;
+std::string serial_from_args(const char *args, std::size_t size) {
+    std::uint32_t name = 0;  // argv[0]
+    if (size > 8) std::memcpy(&name, args, sizeof name);
+    if (name < 0x800 || name >= 0x800 + size) return {};
+    const char *text = args + (name - 0x800);
+    return pace::serial_of(std::string(text, std::find(text, args + size, '\0')));
+}
+
 std::function<void()> event_action(int id, std::uint64_t at) {
     if (id == hw::kEventVblank) return vblank;
     if (id == hw::kEventVblankEnd + 100) return [] { iop::vblank(false); };
@@ -1433,6 +1853,7 @@ bool load_state(const std::uint8_t *data, std::size_t size) {
 #ifndef __EMSCRIPTEN__
         rl_ach_save_loaded();          // unlocks right after this are not Ranked
         rl_ach_casual("save_state");   // a save state is not a save the game made
+        achievements::events::g_run_casual = true;
         achievements::events::state_loaded();  // what the event rules find next, the state already had
 #endif
         std::fprintf(stderr, "[state] loaded frame %llu\n", static_cast<unsigned long long>(g_frames));
@@ -1450,6 +1871,13 @@ bool load_state(const std::string &path) {
         return false;
     }
     const std::vector<std::uint8_t> data{std::istreambuf_iterator<char>(in), {}};
+    if (data.size() > kStateArgs + 128) {
+        const std::string from = serial_from_args(reinterpret_cast<const char *>(data.data()) + kStateArgs, 128), mine = pace::serial_of(g_options.program_path);
+        if (!from.empty() && !mine.empty() && from != mine) {
+            std::fprintf(stderr, "[state] cannot load: %s was made with another disc (%s; this one is %s)\n", path.c_str(), from.c_str(), mine.c_str());
+            return false;
+        }
+    }
     if (!load_state(data.data(), data.size())) return false;
     quick::card_note(os::path(path));  // a state made by a quick key has a copy of its memory card beside it; says so if the card differs
     return true;
@@ -1774,6 +2202,7 @@ int run() {
         }
     }
     gs::stats();
+    disc::report();
     kernel::pace_report();
     ipu::stats();
     if (const std::string path = os::env("PS2_DUMP_AUDIO"); !path.empty()) iop::spu2::dump_audio(path.c_str());
@@ -1898,10 +2327,14 @@ Rendered render_pending(bool surface, const std::function<void(const std::uint32
 }
 
 }
-namespace ps2::gs { int mid_wait(int timeout_ms); }
+namespace ps2::gs { int mid_wait(int timeout_ms); void note_idle(std::uint64_t ns); }
 namespace ps2 {
 void wait_render_work(int timeout_ms) {
-    if (const int ms = gs::mid_wait(timeout_ms); ms > 0) gs::queue::render().wait_for_work(ms);
+    if (const int ms = gs::mid_wait(timeout_ms); ms > 0) {
+        const auto from = std::chrono::steady_clock::now();
+        gs::queue::render().wait_for_work(ms);
+        gs::note_idle(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count()));
+    }
 }
 void wake_render_thread() { gs::queue::render().wake(); }
 bool copy_frame(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) { return gs::copy_frame(rgba, width, height); }

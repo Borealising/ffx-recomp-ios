@@ -1,4 +1,5 @@
 #include "sio2.hpp"
+#include "save_names.hpp"
 
 #include "hw.hpp"
 #include "iop.hpp"
@@ -537,6 +538,21 @@ bool restore_backup(const std::string &named, bool empty, std::vector<std::uint8
 // cannot be used is left exactly as it is, and the run uses a fresh card beside it ("<name>.fresh.ps2", loaded if an earlier run
 // made it), so the game can still save. A second run with the same --memcard gets no card at all: two runs would each write their
 // own card over the other's saves.
+// PS2_SAVE_NAMES=<file>: the saves the game's discs of other regions made are given to the game under its own disc's name (save_names.hpp).
+// c.data has them like that for the whole run; every way out of it (the file, its copies) puts the names back first.
+void other_discs_saves(Card &c) {
+    const std::string list = os::env("PS2_SAVE_NAMES");
+    if (list.empty()) return;
+    if (const std::string wrong = saves::read_list(list, os::utf8(os::path(g_options.program_path).filename())); !wrong.empty()) {
+        std::fprintf(stderr, "[mc] note: the list of save names %s is not used: %s\n", list.c_str(), wrong.c_str());
+        return;
+    }
+    if (!saves::to_game(c.data.data(), c.data.size())) return;
+    std::string which;
+    for (const saves::Moved &m : saves::all().moved) which += std::string(which.empty() ? "" : ", ") + m.was + (m.was_slot == m.now_slot ? "" : std::string(" (as ") + m.now + ")");
+    std::fprintf(stderr, "[mc] saves made with this game's other discs, which this one can use too: %s\n", which.c_str());
+}
+
 void load_card() {
     Card &c = g_card;
     if (c.present || c.looked || g_options.memcard_path.empty()) return;
@@ -595,6 +611,7 @@ void load_card() {
                      c.crash_file.c_str(), c.file.c_str());
     if (got == CardFile::good) c.data.swap(data);
     else c.data.assign(kCardBytes, 0xFF);
+    other_discs_saves(c);
     c.present = true;
     std::fprintf(stderr, "[mc] card in slot 1: %s%s\n", c.file.c_str(), got == CardFile::good ? "" : " (new, unformatted)");
 }
@@ -774,7 +791,10 @@ bool write_card_file(Card &c, bool hurry) {
     if (!problem.empty() && !said) std::fprintf(stderr, "[mc] warning: the card the game has now fails the check (%s); the card file is copied before it is replaced\n", problem.c_str());
     said = said || !problem.empty();
     if (!hurry || !problem.empty()) back_up(c, !problem.empty());
-    return os::replace_file(c.file, c.data.data(), c.data.size());
+    saves::to_file(c.data.data(), c.data.size());
+    const bool done = os::replace_file(c.file, c.data.data(), c.data.size());
+    saves::back_to_game(c.data.data(), c.data.size());
+    return done;
 }
 
 // PS2_TEST_CARD_DIRTY=<frame>[,stop][,hold][,crash] is a switch for scripts/test_memcard.py, not for players. At that frame a marker text is
@@ -871,6 +891,7 @@ int save_card_after_crash(const char **where) {
     std::unique_lock<std::mutex> hold(c.lock, std::defer_lock);
     for (int i = 0; i < 100 && !hold.try_lock(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
     if (!hold.owns_lock()) return 2;
+    saves::to_file(c.data.data(), c.data.size());
     if (!os::replace_file(c.crash_file, c.data.data(), c.data.size())) return 3;
     if (where) *where = c.crash_file.c_str();
     return 1;
@@ -887,7 +908,19 @@ bool card_image(std::vector<std::uint8_t> &out, bool wait) {
         for (int i = 0; i < 40 && !hold.try_lock(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
     if (!hold.owns_lock()) return false;
     out = c.data;
+    saves::to_file(out.data(), out.size());
     return true;
+}
+
+// For the game, as if the card had been taken out and put in again. The driver (mcman) gives a card its terminator, the last byte of every
+// answer, when it first reads it, and reads the card anew when an answer ends with something else. That terminator is 0x5A in most games
+// and 0x55 in early ones (Final Fantasy X, mcman 2.3.20), so neither will do here; 0x66 is a card that is not ready yet.
+void card_changed() {
+    constexpr std::uint8_t kNotSeenYet = 0xAA;
+    Card &c = g_card;
+    if (!c.present) return;
+    std::lock_guard<std::mutex> hold(c.lock);
+    c.term = kNotSeenYet;
 }
 
 std::uint32_t read(std::uint32_t a) {
@@ -1000,6 +1033,8 @@ namespace ps2 {
 void flush_memory_card(bool hurry) { iop::sio2::flush_cards_now(hurry); }
 
 bool memory_card_image(std::vector<std::uint8_t> &out, bool wait) { return iop::sio2::card_image(out, wait); }
+void memory_card_changed() { iop::sio2::card_changed(); }
+bool memory_card_shared() { return !iop::saves::all().moved.empty(); }
 
 // The crash path of the host (host/main.cpp declares it; see save_card_after_crash above for what it does and returns).
 int save_memory_card_after_crash(const char **where) { return iop::sio2::save_card_after_crash(where); }

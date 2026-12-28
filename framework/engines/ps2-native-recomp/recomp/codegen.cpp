@@ -304,13 +304,17 @@ private:
         }
     }
 
-    // Both versions of a switched instruction, chosen by the game variable when it runs. Only plain instructions can be
-    // switched (no branch, no delay slot).
-    void toggled(const Insn &i, const Toggle &t) {
-        const Insn alt = decode(t.word, i.pc);
-        if (flow(alt.op) != Flow::None || alt.op == Invalid) throw std::runtime_error(std::format("toggle at {:08X}: the other version is not a plain instruction", i.pc));
-        line(std::format("if (ld16({}) == {}u) {{", hex(t.cond_addr), t.value));
-        simple(alt);
+    // The versions of a switched instruction, chosen by the game variable when it runs. Only plain instructions can be
+    // switched (no branch); the one in a branch's delay slot too (delay()).
+    void toggled(const Insn &i, const std::vector<Toggle> &versions) {
+        const char *before = "";
+        for (const Toggle &t : versions) {
+            const Insn alt = decode(t.word, i.pc);
+            if (flow(alt.op) != Flow::None || alt.op == Invalid) throw std::runtime_error(std::format("toggle at {:08X}: the other version is not a plain instruction", i.pc));
+            line(std::format("{}if (ld16({}) {} {}u) {{", before, hex(t.cond_addr), t.any ? "!=" : "==", t.any ? 0u : static_cast<unsigned>(t.value)));
+            simple(alt);
+            before = "} else ";
+        }
         line("} else {");
         simple(i);
         line("}");
@@ -396,7 +400,8 @@ private:
         if (ds.op == Invalid) return std::format("stop(c, {}, \"unsupported delay slot\"); return;", pc(ds.pc));
         std::string text;
         capture_ = &text;
-        simple(ds);
+        if (const auto t = options_.toggles.find(ds.pc); t != options_.toggles.end()) toggled(ds, t->second);
+        else simple(ds);
         capture_ = nullptr;
         return text;
     }
