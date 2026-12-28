@@ -6,7 +6,7 @@
   "inputs": [
     {
       "id": "game",
-      "label": "Your disc image (.iso) of Final Fantasy X, European release (PAL), in any of its five languages: English SCES-50490, French SCES-50491, German SCES-50492, Italian SCES-50493 or Spanish SCES-50494.",
+      "label": "Your disc image (.iso) of Final Fantasy X: the European release (PAL), in any of its five languages (English SCES-50490, French SCES-50491, German SCES-50492, Italian SCES-50493 or Spanish SCES-50494), or the Japanese Final Fantasy X International (SLPS-25088, texts in Japanese or English).",
       "formats": [
         {
           "type": "file",
@@ -21,7 +21,8 @@
           "SCES-50491",
           "SCES-50492",
           "SCES-50493",
-          "SCES-50494"
+          "SCES-50494",
+          "SLPS-25088"
         ]
       },
       "dumps": [
@@ -49,6 +50,37 @@
           "name": "Spain",
           "size": 4600692736,
           "crc32": "f0077f3d"
+        },
+        {
+          "name": "Japan, International",
+          "size": 4527521792,
+          "crc32": "cf132e2c"
+        }
+      ]
+    },
+    {
+      "id": "dlc1",
+      "label": "Japanese voices: your disc image (.iso) of the first Japanese Final Fantasy X (2001, SLPS-25050). Only its voices are used, with the texts of your other disc.",
+      "role": "dlc",
+      "optional": true,
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "iso"
+          ]
+        }
+      ],
+      "check": {
+        "ids": [
+          "SLPS-25050"
+        ]
+      },
+      "dumps": [
+        {
+          "name": "Japan",
+          "size": 4584144896,
+          "crc32": "7811a68c"
         }
       ]
     }
@@ -61,6 +93,7 @@
       "--prepare",
       "--program-only",
       "--game={input:game}",
+      "--voices={input:dlc1}",
       "--data",
       "{data}"
     ],
@@ -76,14 +109,17 @@
     "args": [
       "--play",
       "--game={input:game}",
+      "--voices={input:dlc1}",
       "--data",
       "{data}"
-    ]
+    ],
+    "opens": "game"
   },
   "saves": [
     "{data}/savefiles/ffx.ps2",
     "{data}/savefiles/ffx.backups",
-    "{data}/savefiles/keys.ini"
+    "{data}/savefiles/keys.ini",
+    "{data}/savefiles/achievements.txt"
   ],
   "folders": {
     "saves": [
@@ -94,6 +130,11 @@
     "logs": [
       {
         "path": "{data}/savefiles/logs"
+      }
+    ],
+    "mods": [
+      {
+        "path": "{install}/mods"
       }
     ]
   },
@@ -191,12 +232,24 @@
       "id": "shape",
       "label": "Picture shape",
       "group": "Picture",
-      "help": "The game is drawn in 4:3; Stretch fills the screen.",
+      "help": "16:9 and 16:10 show more of the scenery at the sides, with nothing stretched: pick your screen's own (16:10: Steam Deck, many laptops); 4:3 keeps the original shape; Stretch fills the screen.",
       "choices": [
         {
           "label": "4:3",
           "set": {
             "shape": "4:3"
+          }
+        },
+        {
+          "label": "16:9",
+          "set": {
+            "shape": "16:9"
+          }
+        },
+        {
+          "label": "16:10",
+          "set": {
+            "shape": "16:10"
           }
         },
         {
@@ -207,14 +260,14 @@
         }
       ],
       "defaults": {
-        "shape": "stretch"
+        "shape": "16:9"
       }
     },
     {
       "id": "scale",
       "label": "Resolution",
       "group": "Picture",
-      "help": "Times the console's resolution. Auto picks it by your screen and your graphics card (at most 2x on a graphics chip inside the processor or with less than 4 GB, 3x with less than 8 GB). Higher is sharper and needs more from the graphics card.",
+      "help": "Times the console's resolution. Auto picks it by your screen and your graphics card (at most 2x on a graphics chip inside the processor or with less than 4 GB, 3x with less than 8 GB or on a card that 4x leaves without room for the heavy moments). Higher is sharper and needs more from the graphics card.",
       "choices": [
         {
           "label": "Auto (by screen and card)",
@@ -223,25 +276,25 @@
           }
         },
         {
-          "label": "1x (console)",
+          "label": "1x (416p, the console's)",
           "set": {
             "scale": "1"
           }
         },
         {
-          "label": "2x",
+          "label": "2x (832p)",
           "set": {
             "scale": "2"
           }
         },
         {
-          "label": "3x (1080p)",
+          "label": "3x (1248p)",
           "set": {
             "scale": "3"
           }
         },
         {
-          "label": "4x (1440p / 4K)",
+          "label": "4x (1664p, between 1440p and 4K)",
           "set": {
             "scale": "4"
           }
@@ -356,6 +409,41 @@
       }
     },
     {
+      "id": "hd_letters",
+      "label": "HD letters",
+      "group": "Picture",
+      "help": "The game's letters, numbers and subtitles drawn again, sharp at 2x and up. Auto: HD with any of the HD options. PS2: the game's own. HD, slim: narrower, the ones of version 1.0.13.",
+      "choices": [
+        {
+          "label": "Auto",
+          "set": {
+            "hd_letters": "auto"
+          }
+        },
+        {
+          "label": "PS2",
+          "set": {
+            "hd_letters": "off"
+          }
+        },
+        {
+          "label": "HD",
+          "set": {
+            "hd_letters": "on"
+          }
+        },
+        {
+          "label": "HD, slim (1.0.13)",
+          "set": {
+            "hd_letters": "slim"
+          }
+        }
+      ],
+      "defaults": {
+        "hd_letters": "auto"
+      }
+    },
+    {
       "id": "detail",
       "label": "Texture detail",
       "group": "Picture",
@@ -451,7 +539,7 @@
       "label": "Refresh rate",
       "group": "Picture",
       "in": "launcher",
-      "help": "50 Hz is the European original. 60 Hz runs the whole game 20% faster, like the USA version. Good: even motion on a 60 Hz screen, light on the graphics card. Bad: the dialogues can get out of sync. For smoother motion at the same speed, use 60 FPS.",
+      "help": "Not for the Japanese International disc, which always runs at its own 60 Hz. 50 Hz is the European original. 60 Hz runs the whole game 20% faster, like the USA version. Good: even motion on a 60 Hz screen, light on the graphics card. Bad: the dialogues can get out of sync. For smoother motion at the same speed, use 60 FPS.",
       "choices": [
         {
           "label": "50 Hz (original PAL)",
@@ -468,6 +556,52 @@
       ],
       "defaults": {
         "refresh": "50"
+      }
+    },
+    {
+      "id": "mods",
+      "label": "Mods",
+      "group": "Picture",
+      "help": "Pictures made by players in the place of the game's own, from the folders in \"mods\" (each mod is a folder; texture packs made for PCSX2 work). Only what is drawn changes. The game's launcher has a Mods tab to switch each one.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "mods": "off"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "mods": "on"
+          }
+        }
+      ],
+      "defaults": {
+        "mods": "off"
+      }
+    },
+    {
+      "id": "vsync",
+      "label": "V-Sync",
+      "group": "Picture",
+      "help": "Only whole pictures go to the screen, at its own pace. Off: a little less delay, but the picture may look cut when it moves (tearing).",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "vsync": "on"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "vsync": "off"
+          }
+        }
+      ],
+      "defaults": {
+        "vsync": "on"
       }
     },
     {
@@ -619,6 +753,52 @@
       }
     },
     {
+      "id": "voices",
+      "label": "Voices",
+      "group": "Game",
+      "help": "Japanese: the voices of the first Japanese disc (SLPS-25050), which you add in the setup's Add-ons; the texts stay in the language of your disc. What has no voice there, such as the Fayth in the temples, has only subtitles.",
+      "choices": [
+        {
+          "label": "English",
+          "set": {
+            "japanese_voices": "off"
+          }
+        },
+        {
+          "label": "Japanese",
+          "set": {
+            "japanese_voices": "on"
+          }
+        }
+      ],
+      "defaults": {
+        "japanese_voices": "off"
+      }
+    },
+    {
+      "id": "english_bonus",
+      "label": "English Audio for Bonus Content",
+      "group": "Game",
+      "help": "Only used with the Japanese voices. The scenes with the Dark Aeons came later and only exist with English voices. On: you hear them in English. Off: they are silent, with their subtitles.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "english_bonus": "off"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "english_bonus": "on"
+          }
+        }
+      ],
+      "defaults": {
+        "english_bonus": "off"
+      }
+    },
+    {
       "id": "albhed_subtitles",
       "label": "Al Bhed subtitles translated",
       "group": "Game",
@@ -639,6 +819,29 @@
       ],
       "defaults": {
         "albhed_subtitles": "off"
+      }
+    },
+    {
+      "id": "no_random_battles",
+      "label": "No random battles",
+      "group": "Game",
+      "help": "Walk around without being stopped, as with an armour that has No Encounters. The battles of the story stay, and achievements are not affected. While you play, R3 (the right stick) turns it on and off.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "no_random_battles": "off"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "no_random_battles": "on"
+          }
+        }
+      ],
+      "defaults": {
+        "no_random_battles": "off"
       }
     },
     {
@@ -681,6 +884,12 @@
           "label": "Italiano",
           "set": {
             "language": "it"
+          }
+        },
+        {
+          "label": "日本語",
+          "set": {
+            "language": "ja"
           }
         }
       ],
@@ -739,7 +948,7 @@
     }
   ],
   "exit_codes": {
-    "2": "This disc image is not Final Fantasy X (Europe, SCES-50490 to SCES-50494). Pick your European copy on the game's page.",
+    "2": "This disc image is not Final Fantasy X (Europe, SCES-50490 to SCES-50494, or the Japanese International, SLPS-25088). Pick your copy on the game's page.",
     "3": "A file of the game is missing. Install it again.",
     "8": "Your processor has no AVX2: FFX Recomp needs a processor from about 2015 or later.",
     "9": "Not enough free space: building the game needs about 2 GB on the game's drive.",
@@ -761,10 +970,17 @@
     },
     "recommended": {
       "cpu": "6 cores or more with AVX2 (faster first build)",
-      "gpu": "GTX 1660 SUPER for 3x (1080p); RTX 3060 Ti / RX 6700 XT or better for 4x (1440p / 4K)",
+      "gpu": "GTX 1660 SUPER for 3x (1248p); RTX 3060 Ti / RX 6700 XT or better for 4x (1664p), and a faster one for 4x with 60 FPS",
       "ram": "16 GB",
       "storage": "3 GB, plus about 8 GB for an optional HD texture pack"
     },
     "notes": "The launcher picks a preset by your screen and graphics card the first time: Light (2x), Balanced (3x, HD scenery), Quality (4x, everything HD, 60 FPS) or Steam Deck. It then measures the card while you play."
-  }
+  },
+  "actions": [
+    {
+      "id": "mods",
+      "label": "Open Mods Folder",
+      "open": "mods"
+    }
+  ]
 }

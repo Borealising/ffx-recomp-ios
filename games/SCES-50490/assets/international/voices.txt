@@ -1,0 +1,24 @@
+# The spoken lines of another edition of the game (engine voices.cpp): where the game's program looks a line up, and where its list of files says that a file begins. Only addresses; nothing of the game.
+# (the program of the Japanese International disc)
+line 2D6E8C a0
+found 2D6F70 v0 a1
+file 163160 v0 a0 a2 a1
+list 279
+index 25 0
+lines 25 0 20 1
+lines 27 21 99 0
+# The shouts of a battle: one pack of 45 (group 24, file 5), put whole in the sound side's memory when the game starts. shouts <group> <file> <where the game has one said> <where it keeps the
+# pack's place there>
+shouts 24 5 253780 69BACC
+# The banks of effects (group 44: file 1 says where each one is in file 0) with voices among their sounds: laughs, a recording played in a scene
+banks 44 1 0 1112 1134 1135 1197 1199 1213 3999 4009 4010 4037 4042 4087 4088
+# Lines this edition has in two and the other in one: how many sectors of it go with the first (a pause between two sentences), and the rest with the second. The announcer on the road of the
+# first Zanarkand.
+halves 10503 10509 90
+halves 10504 10510 62
+halves 10505 10511 77
+halves 10508 10512 79
+# The lines the other disc does not have (the fayth in the temples, who have no voice there, and the scenes that came with later editions) are only read
+quiet
+# ... but for the scenes with the Dark Aeons, which only exist with these voices: the player chooses (the launcher's "English Audio for Bonus Content")
+bonus 205701 205702 206101 206102 207101 207102 207103 208101 208102

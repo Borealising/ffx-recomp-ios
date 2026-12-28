@@ -1,0 +1,10 @@
+# The saves of the memory card, for every disc FFX Recomp plays (runtime/src/iop/save_names.hpp): each disc lists and loads the ones the
+# others made. In the card's file every save keeps the name of the disc that made it.
+# Europe: English, German, French, Italian, Spanish; Japan: International
+names  BESCES-50490 BESCES-50492 BESCES-50491 BESCES-50493 BESCES-50494 BISLPS-25088
+folder FF0906##
+file   010906##.ico
+byte   4
+slots  99
+# the International disc keeps the language of its texts in the save (0 Japanese, 1 English): one made in Europe opens in English
+bit    SLPS-25088 0x3D4E 0x01 0x40 0x64B8 0x1A 0x1F

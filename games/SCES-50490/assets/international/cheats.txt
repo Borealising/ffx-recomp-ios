@@ -1,0 +1,54 @@
+# Final Fantasy X (PAL, SCES-50490): cheats for the launcher's Cheats section (system.cpp cheats::, PS2_CHEATS_FILE / PS2_CHEATS).
+# Save data from 0x3194D0 (see the achievement events). Party members: 0x94 bytes each from 0x31EAA0 (save data +0x55D0), Tidus,
+# Yuna, Auron, Kimahri, Wakka, Lulu, Rikku; +0x10 total AP (u32), +0x14 AP towards the next Sphere Level (u32), +0x28 bit 0x10 joined.
+# Found 2026-12-18 from the user's saves: a Nemesis win (55 000 AP) raised member 1's +0x10 by 55 000 and left +0x14 at 11 000.
+
+# The AP of a battle (found 2026-12-26 in the game's program, 0x1DC850 and 0x1DC888): 0x31FC70 what each member is to get (u32 each), 0x31FC28 what was there before the battle, 0x31FBF0 who was in it
+# (one byte each: the rows of the results screen), 0x31FC14 who did something in it. At the end the game takes the AP back from whoever did nothing, and the results screen hands out what is left, level by level.
+
+# Double AP: the AP of a battle counts twice, before it is handed out (up to 1.0.12 the extra went to the totals by itself and did not show in the results)
+gain  ap2      u32 0x31F8F0 stride 4 count 18 times 2
+
+# AP for the whole party: every character who has joined counts as one who was in the battle and did something; what was there "before" follows what is there now, so nobody loses it
+set   apshare  u8  0x31F870 stride 1 count 7 = 1 who u8 0x31E748 0x94 &0x10
+set   apshare  u8  0x31F894 stride 1 count 7 = 1 who u8 0x31E748 0x94 &0x10
+copy  apshare  u32 0x31F8A8 from 0x31F8F0 stride 4 count 7 who u8 0x31E748 0x94 &0x10
+
+# Double gil: what each enemy leaves counts twice as it falls (0x31FCBC, the gil of the battle so far: found 2026-12-26 in the game's program, 0x1DD0BC adds to it), so the
+# results screen shows it and counts it into the total by itself. The rest of the gil earned (chests, sales, stolen) counts twice in the total (save data +0x3D48; the game's
+# limit is 999 999 999); "paid" keeps the battle's part from counting twice again. The game empties 0x31FCBC when it goes back to the field.
+gain  gil2     u32 0x31F93C times 2 max 999999999
+gain  gil2     u32 0x31CE98 times 2 max 999999999 paid u32 0x31F93C
+
+# No random battles: the game's own switch for them, 0x3173F7: 1 they can start, 0 they cannot (found 2026-12-27 in its program). 0x1AE658 rolls for a battle at each step and leaves at once when it is 0;
+# 0x1BF2B8 sets it, 0 when somebody wears an armour with No Encounters (bit 2 of each member's +0x4E). The battles of the story do not go through there. Switched off, the game's own answer is put back.
+# (normal: the game itself has this, so the achievements of the run stay normal; the launcher and F1 have it as an option of its own, beside the Al Bhed subtitles, and R3 switches it: 27/12)
+set   noenc    u8  0x317077 = 0 off 1 unless u16 0x31E76A 0x94 18 &2 normal
+
+# The three side quests (2026-12-27; a player's idea): some bytes of the program of the room each one lives in, put there while that room is loaded (system.cpp "room"; found in the rooms' programs, `rooms`: where the game keeps the
+# address of the file of the room). Each has the hash of what must be there, so nothing is touched in another room or another edition.
+rooms 0x30BA58
+
+# Lightning (Thunder Plains, south and north): the character dodges each bolt by himself. The game asks "was the button pressed once in the 12 pictures of the flash?"; here the answer is always yes. It counts them as always.
+room  bolts       kami0000 03848 A25F49E1 AE0100
+room  bolts       kami0300 06694 E452E5D4 AE0100
+
+# Butterflies (Macalania Woods, both hunts): instead of 30 or 40 seconds, the hunt lasts until the seven are caught (or the room is left); the clock on the screen stands still.
+room  butterflies mcfr0100 03A2D 57A7157D AE0100AE2500AE06003825AE000025AE000025AE000025AE000025AE000025AE000025AE000025AE000025AE000025AE0100D800009F1B00AE070006D70A00AE000025AE000025AE000025
+room  butterflies mcfr0200 00A17 510F8C99 AE0100AE1A00AE06003825AE000025AE000025AE000025AE000025AE000025AE000025AE000025AE000025AE000025AE0100D800009F1500AE070006D70A00AE000025AE000025AE000025
+
+# Chocobo training (Calm Lands): each "did it touch the player?" of the balls and the birds is always no, in Dodger, Hyper Dodger and Catcher Chocobo. The balloons are caught as always, and the trainer is still hit.
+room  chocobo     nagi0000 26F0F 319AC226 AEFFFF
+room  chocobo     nagi0000 2719F 319AC226 AEFFFF
+room  chocobo     nagi0000 27411 319AC226 AEFFFF
+room  chocobo     nagi0000 275DC 26917F22 AEFFFF
+room  chocobo     nagi0000 2776C 4C93F98B AEFFFF
+room  chocobo     nagi0000 278FC 4C93F98B AEFFFF
+room  chocobo     nagi0000 27A8C 26917F22 AEFFFF
+room  chocobo     nagi0000 27C1C 26917F22 AEFFFF
+room  chocobo     nagi0000 27DAC 26917F22 AEFFFF
+room  chocobo     nagi0000 27F3C 26917F22 AEFFFF
+room  chocobo     nagi0000 297E6 008F04B9 AEFFFF
+room  chocobo     nagi0000 29977 008F04B9 AEFFFF
+room  chocobo     nagi0000 29B08 008F04B9 AEFFFF
+room  chocobo     nagi0000 29C99 008F04B9 AEFFFF

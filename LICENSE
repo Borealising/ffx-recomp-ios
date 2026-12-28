@@ -58,6 +58,8 @@ The source code in this repository is published under this license.
   - Recomp Achievements, rcheevos, cJSON, xxHash, SMAA, stb_truetype, the IPU tables from Play!, SDL2, wgpu-native, the
     DirectX Shader Compiler and LLVM-MinGW keep their own licenses: see THIRD-PARTY-NOTICES.md (in a release:
     THIRD-PARTY-NOTICES.txt).
+  - The Japanese letters of the launcher and the quick menu (assets/fonts) are a part of M PLUS 1p, by the M+ Project
+    Authors: SIL Open Font License 1.1, in assets/fonts/OFL.txt.
 
 
 6. No warranty

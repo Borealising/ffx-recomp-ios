@@ -4,7 +4,12 @@
   "source": "events",
   "console": "ps2",
   "copies": [
-    "SCES-50490"
+    "SCES-50490",
+    "SCES-50491",
+    "SCES-50492",
+    "SCES-50493",
+    "SCES-50494",
+    "SLPS-25088"
   ],
   "versions": ">=1.0.2",
   "achievements": [
@@ -290,7 +295,7 @@
     {
       "id": 34,
       "title": "Wing Chaser",
-      "description": "Win the Mercury Sigil in the Macalania butterfly hunt",
+      "description": "Win the Saturn Sigil in the Macalania butterfly hunt",
       "points": 10,
       "event": "butterflies",
       "icon": "leaf"
@@ -351,6 +356,15 @@
       "points": 10,
       "event": "luca_win",
       "icon": "medal:cyan"
+    },
+    {
+      "id": 43,
+      "title": "The Whole Story",
+      "description": "Unlock every other achievement",
+      "points": 50,
+      "event": "everything",
+      "icon": "trophy:cyan",
+      "bonus": true
     }
   ]
 }

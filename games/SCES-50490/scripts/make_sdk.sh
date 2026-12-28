@@ -4,7 +4,7 @@
 #   build/sdk/lib          libps2runtime.a (the runtime this build linked), libwgpu_native.a, libSDL2.dll.a
 #   build/sdk/obj          the window/host objects of ps2run (host/*.cpp)
 #   build/sdk/game         entries.txt (addresses only) and vu1.txt (where each vector program is in the disc's program: no game bytes);
-#                          de-es/ the entries and toggles moved for the German and Spanish programs
+#                          de-es/ the entries and toggles moved for the German and Spanish programs; international/ the Japanese one's own
 #   build/sdk/build_id     "ffx-recomp <version> sdk:<hash>": a new id makes the player's PC build again
 #   build/release_tools    eerecomp.exe and vurecomp.exe (the translator)
 # Called by gerar_recomp.sh after port.sh (the native build is there: same runtime, same flags).
@@ -34,6 +34,8 @@ cp "$G/patches/widescreen.toggles" "$S/game/toggles.txt"   # endereços e palavr
 # usa sdk/game/de-es para eles (launcher.cpp kDiscs). Francês e italiano usam os do inglês.
 mkdir -p "$S/game/de-es"
 "${py[@]}" -I "$G/scripts/shift_addresses.py" "$G/recomp/de-es.shift" "$S/game/entries.txt" "$S/game/de-es/entries.txt" "$S/game/toggles.txt" "$S/game/de-es/toggles.txt"
+# o disco japonês International (SLPS_250.88): outro programa, com os seus endereços (recomp/international: só endereços e instruções nossas, nada do jogo)
+mkdir -p "$S/game/international"; cp "$G/recomp/international/"*.txt "$S/game/international/"
 if [ -n "$NODISC" ]; then cp "$G/recomp/vu1.txt" "$S/game/vu1.txt"; else
 V=$G/recomp/vu1; [ -d "$V" ] || V=$G/build/work/vu1   # no repositório público só há a receita: os programas refeitos no gerar_recomp.sh
 "${py[@]}" -I "$G/scripts/make_vu_recipe.py" "$G/build/work/disc/SCES_504.90" "$V" "$S/game/vu1.txt"
@@ -60,7 +62,7 @@ T=$G/build/THIRD-PARTY-NOTICES.txt
   echo "--- cJSON (in Recomp Achievements) ---"; cat "$E/third_party/recompachievements/third_party/cjson/LICENSE"; echo
   echo "--- Real-ESRGAN (assets/effects/hd-scenery.net, hd-films.net) ---"; cat "$G/assets/effects/hd-scenery.LICENSE.txt"; echo
   echo "--- ArtCNN (in the engine: the small network of the HD films) ---"; cat "$E/runtime/src/gs/gpu/film_net.LICENSE.txt"; echo
-  echo "--- M PLUS 2, M PLUS 1p and STIX Two Text (assets/letters) ---"; cat "$G/assets/letters/letters.LICENSE.txt"; echo
+  echo "--- M PLUS 2, M PLUS 1p and STIX Two Text (assets/letters; M PLUS 1p also in assets/fonts, renamed and with only the letters used) ---"; cat "$G/assets/letters/letters.LICENSE.txt"; echo
   echo "--- DirectX Shader Compiler (bin/dxcompiler.dll, bin/dxil.dll) ---"
   cat "$E/third_party/dxc/LICENCE-MIT.txt"; echo; cat "$E/third_party/dxc/LICENSE-LLVM.txt"; echo; cat "$E/third_party/dxc/LICENSE-MS.txt"; echo
   cat << 'NOTE'

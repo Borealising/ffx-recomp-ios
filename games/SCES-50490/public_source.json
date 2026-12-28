@@ -52,6 +52,7 @@
     "/docs/",
     "/third_party/",
     "/launcher/",
+    "/tools/",
     "*.o",
     "/scripts/find_hd_texture.py",
     "/scripts/ppmsig.cpp",
@@ -72,7 +73,9 @@
     "/tools/entrylist.cpp",
     "/tools/texmod.cpp",
     "/FFX_MOTOR.md",
-    "/bancada_60fps/"
+    "/bancada_60fps/",
+    "/bancada_16x9/",
+    "/bancada_letras/"
    ]
   },
   {
@@ -168,6 +171,9 @@
  ],
  "forbid_names": [
   "SCES_504.90",
+  "SLPS_250.88",
+  "SLPS_250.50",
+  "japanese.bin",
   "ps2run.exe",
   "entries.bin",
   "keys.ini",
@@ -181,6 +187,7 @@
  "binary_ok": [
   ".png",
   ".ico",
+  ".ttf",
   "/hd-scenery.net",
   "/hd-films.net"
  ],

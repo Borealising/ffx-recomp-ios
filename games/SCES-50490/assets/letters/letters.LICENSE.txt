@@ -1,6 +1,13 @@
-letters.png: the letters of the game drawn again for this port, made with the font M PLUS 2 (and M PLUS 1p for two arrows), under the licence below.
+letters.png and numbers.png: the letters and the numbers of the game drawn again for this port, made with the font Barlow Semi Condensed (and M PLUS 1p for two arrows), each letter as wide as the game's
+own; some of the letters (A, I, M, Q, W, a, f, t, w, 3, 4, 7) are drawn by us to go with it. Under the licence below.
 
+slim-letters.png and slim-numbers.png: the same in another design, made with the font M PLUS 2 (and M PLUS 1p for two arrows), under the same licence.
+
+names.png: the names of the places on the map of the airship, made with the font Inter (Black), under the same licence.
+
+Copyright 2017 The Barlow Project Authors (https://github.com/jpt/barlow)
 Copyright 2021 The M+ FONTS Project Authors (https://github.com/coz-m/MPLUS_FONTS)
+Copyright 2020 The Inter Project Authors (https://github.com/rsms/inter)
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:

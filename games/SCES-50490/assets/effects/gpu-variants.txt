@@ -4,6 +4,33 @@
 # 21/12 from the logs of the tests (descent, 20 saves, battles); 24/12: the "a" ones, and the ones with lines (slow to build) last.
 # 24/12 (2): "l" for big layers of painted scenery alone, and the ones without the code for cells.
 # 24/12 (3): nine more, asked for in two long sessions.
+# 27/12: "t": the light program (gs.wgsl raster_light, L_* bits), for nearly all of a picture: first the ones every scene needs, the others last.
+8F t
+87 t
+83 t
+81 t
+61 t
+20 t
+103 t
+07 t
+03 t
+00 t
+01 t
+05 t
+21 t
+19 t
+09 t
+8B t
+41 t
+1D t
+25 t
+183 t
+0D t
+11 t
+05 ta
+01 ta
+21 ta
+19 ta
 060
 061
 062
@@ -135,3 +162,24 @@
 1FB m
 1FD m
 0F5 m
+45 t
+3D t
+5D t
+59 t
+49 t
+65 t
+51 t
+7D t
+29 t
+4D t
+23 t
+39 t
+15 t
+2D t
+55 t
+69 t
+31 t
+107 t
+6D t
+1D ta
+09 ta

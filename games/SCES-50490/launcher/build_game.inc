@@ -1,7 +1,7 @@
 // ---- building the game on the player's PC (the release carries no game code: Recomp Launcher's rule, and the engine's own)
 // "FFX Recomp.exe --prepare --game=<disc image> [--data <folder>]" runs with no window and prints "progress <0..1> <text>" lines, as
 // Recomp Launcher's prepare step asks; the launcher's own window runs the same command and shows those lines. Steps:
-//   1  the program from the player's disc (SCES_504.90 to .94: launcher.cpp kDiscs) -> <data>\build\work
+//   1  the program from the player's disc (SCES_504.90 to .94, SLPS_250.88: launcher.cpp kDiscs) -> <data>\build\work
 //   2  the vector unit programs, rebuilt from pieces of that program (sdk\game\vu1.txt says where they are; no game bytes in it)
 //   3  the translator (bin\eerecomp.exe, bin\vurecomp.exe)       -> <data>\build\gen (C++)
 //   4  the C++ compiler that comes with the game (compiler\)     -> <data>\build\obj, then <data>\build\ps2run.exe with sdk\lib + sdk\obj
@@ -86,6 +86,17 @@ static void remove_tree(const std::wstring &p) {
     op.pFrom = from.c_str();
     op.fFlags = FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
     SHFileOperationW(&op);
+}
+static std::vector<std::wstring> folders_in(const std::wstring &dir) {
+    std::vector<std::wstring> out;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && std::wcscmp(fd.cFileName, L".") && std::wcscmp(fd.cFileName, L"..")) out.push_back(fd.cFileName);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return out;
 }
 static std::vector<std::wstring> files_in(const std::wstring &dir, const wchar_t *pattern) {
     std::vector<std::wstring> out;
@@ -264,8 +275,8 @@ static bool stamp_is(const std::wstring &marker, const std::string &stamp) {
 
 // The vector unit programs as the game puts them in VU1's 16 KiB of code memory: each one is pieces of the game's program, laid at an
 // offset (sdk\game\vu1.txt: "<file> <offset> <crc32> <elf offset>:<bytes> ..."). The crc is of the whole 16 KiB image.
-static int rebuild_vu_programs(const std::vector<unsigned char> &elf, const std::wstring &to) {
-    const std::string recipe = read_text(g_dir + L"\\sdk\\game\\vu1.txt");
+static int rebuild_vu_programs(const std::vector<unsigned char> &elf, const std::wstring &to, const std::wstring &sdk_game) {
+    const std::string recipe = read_text((exists(sdk_game + L"\\vu1.txt") ? sdk_game : g_dir + L"\\sdk\\game") + L"\\vu1.txt");   // (a program that has them elsewhere brings its own)
     make_dirs(to);
     int made = 0;
     size_t at = 0;
@@ -325,6 +336,64 @@ static bool effects_compiled(const std::wstring &C) {
     return false;
 }
 
+// ---- another disc (another language, 2026-12-27): the program built for each of the last discs used is kept, with the effects compiled for it (they go together: ee_live.cpp's stamp has the
+// program in it), in <data>\build\kept\<checksum of the disc's program>. Going back to one of them moves files and takes a second, instead of a build of minutes. About 540 MB each: the last
+// two are kept, besides the one in use. One of another release is of no use any more.
+static std::string stamp_in(const std::wstring &marker) {
+    std::string s = read_text(marker);
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+    return s;
+}
+static std::wstring kept_dir(const std::string &stamp) {
+    const size_t at = stamp.find(" elf:");
+    return at == std::string::npos || stamp.size() < at + 13 ? std::wstring() : build_dir() + L"\\kept\\" + from_utf8(stamp.substr(at + 5, 8));
+}
+// build\ gets the program of the disc 'wanted' (its stamp) when it was kept; the one there goes aside. True when it is there at the end.
+static bool bring_program(const std::string &wanted, const std::vector<unsigned char> &elf, const std::wstring &sdk_game) {
+    const std::wstring B = build_dir(), C = cache_dir(), K = B + L"\\kept", exe = game_program();
+    const auto move = [](const std::wstring &from, const std::wstring &to) { return MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING) != 0; };
+    const size_t cut = wanted.find(" elf:");
+    if (cut == std::string::npos) return false;
+    const std::string release = wanted.substr(0, cut + 5), now = stamp_in(B + L"\\program.ok");
+    const auto this_release = [&](const std::string &s) { return s.compare(0, release.size(), release) == 0; };
+    if (now == wanted && exists(exe)) return true;
+    if (this_release(now) && exists(exe)) {
+        const std::wstring to = kept_dir(now);
+        remove_tree(to), make_dirs(to);
+        if (!move(exe, to + L"\\ps2run.exe")) { remove_tree(to); return false; }   // (it is running)
+        if (exists(C + L"\\ee-live")) MoveFileExW((C + L"\\ee-live").c_str(), (to + L"\\ee-live").c_str(), 0);
+        if (exists(B + L"\\ok")) move(B + L"\\ok", to + L"\\ok");
+        DeleteFileW((B + L"\\program.ok").c_str());
+        write_text(to + L"\\program.ok", now + "\n");   // (last: one cut short is not taken; its time says when it was put aside)
+    }
+    std::vector<std::pair<ULONGLONG, std::wstring>> others;
+    for (const std::wstring &name : folders_in(K)) {
+        const std::wstring d = K + L"\\" + name;
+        const std::string s = stamp_in(d + L"\\program.ok");
+        if (s == wanted) continue;
+        WIN32_FILE_ATTRIBUTE_DATA a{};
+        if (!this_release(s) || !GetFileAttributesExW((d + L"\\program.ok").c_str(), GetFileExInfoStandard, &a)) remove_tree(d);
+        else others.push_back({(static_cast<ULONGLONG>(a.ftLastWriteTime.dwHighDateTime) << 32) | a.ftLastWriteTime.dwLowDateTime, d});
+    }
+    std::sort(others.rbegin(), others.rend());
+    for (size_t i = 2; i < others.size(); ++i) remove_tree(others[i].second);
+    const std::wstring from = kept_dir(wanted);
+    if (stamp_in(from + L"\\program.ok") != wanted || !exists(from + L"\\ps2run.exe")) return false;
+    DeleteFileW((B + L"\\ok").c_str());
+    DeleteFileW((B + L"\\program.ok").c_str());
+    if (!move(from + L"\\ps2run.exe", exe)) return false;
+    if (exists(from + L"\\ee-live")) {
+        remove_tree(C + L"\\ee-live"), make_dirs(C);
+        MoveFileExW((from + L"\\ee-live").c_str(), (C + L"\\ee-live").c_str(), 0);
+    }
+    remove_tree(C + L"\\vu1");
+    if (rebuild_vu_programs(elf, C + L"\\vu1", sdk_game) < 0) return false;
+    if (exists(from + L"\\ok")) move(from + L"\\ok", B + L"\\ok");
+    write_text(B + L"\\program.ok", wanted + "\n");
+    remove_tree(from);
+    return true;
+}
+
 // The whole step. Returns a BuildExit.
 static int build_game(const std::wstring &iso, bool program_only = false) {
     const std::wstring B = build_dir(), W = B + L"\\work", GEN = B + L"\\gen", OBJ = B + L"\\obj", C = cache_dir();
@@ -334,8 +403,8 @@ static int build_game(const std::wstring &iso, bool program_only = false) {
     progress(0.0, T(L"Checking your disc", L"A verificar o disco"));
     const Disc *disc = disc_of(iso);
     if (!disc) {
-        say(std::string("error ") + to_utf8(T(L"This disc image is not Final Fantasy X (Europe, SCES-50490 to SCES-50494).",
-                                                L"Esta imagem não é do Final Fantasy X (Europa, SCES-50490 a SCES-50494).")));
+        say(std::string("error ") + to_utf8(T(L"This disc image is not Final Fantasy X (Europe, SCES-50490 to SCES-50494, or International, SLPS-25088).",
+                                                L"Esta imagem não é do Final Fantasy X (Europa, SCES-50490 a SCES-50494, ou International, SLPS-25088).")));
         return kBuildWrongDisc;
     }
     const std::wstring sdk_game = g_dir + L"\\sdk\\game" + disc->sdk;   // the entry points and patched instructions of this disc's program
@@ -352,12 +421,6 @@ static int build_game(const std::wstring &iso, bool program_only = false) {
                                  L"Este processador não tem AVX2: o FFX Recomp precisa de um processador de 2015 ou mais recente.")));
         return kBuildNoAvx2;
     }
-    ULARGE_INTEGER free_bytes{};
-    if (GetDiskFreeSpaceExW(g_data.c_str(), &free_bytes, nullptr, nullptr) && free_bytes.QuadPart < (2ull << 30)) {
-        say("error " + to_utf8(T(L"Not enough free space: the build needs about 2 GB on this drive.",
-                                 L"Falta espaço livre: a compilação precisa de cerca de 2 GB neste disco.")));
-        return kBuildDisk;
-    }
     std::vector<unsigned char> elf;
     if (!read_disc_file(iso, disc->program, elf)) {
         say("error " + to_utf8(T(L"Could not read the game's program from the disc image.", L"Não foi possível ler o programa do jogo da imagem do disco.")));
@@ -366,9 +429,16 @@ static int build_game(const std::wstring &iso, bool program_only = false) {
     const std::string stamp = build_stamp(crc32_of(elf.data(), elf.size()));
     log_only("stamp: " + stamp);
     const std::wstring program_ok = B + L"\\program.ok", all_ok = B + L"\\ok";
+    if (!stamp_is(program_ok, stamp) && bring_program(stamp, elf, sdk_game)) log_only("a disc used before: its program was kept");
     if (stamp_is(all_ok, stamp) && exists(game_program()) && effects_compiled(cache_dir())) {
         progress(1.0, T(L"Already built", L"Já está compilado"));
         return kBuildOk;
+    }
+    ULARGE_INTEGER free_bytes{};
+    if (GetDiskFreeSpaceExW(g_data.c_str(), &free_bytes, nullptr, nullptr) && free_bytes.QuadPart < (2ull << 30)) {
+        say("error " + to_utf8(T(L"Not enough free space: the build needs about 2 GB on this drive.",
+                                 L"Falta espaço livre: a compilação precisa de cerca de 2 GB neste disco.")));
+        return kBuildDisk;
     }
     const std::wstring compiler_bin = g_dir + L"\\compiler\\bin";
     wchar_t path_now[32768];
@@ -389,7 +459,7 @@ static int build_game(const std::wstring &iso, bool program_only = false) {
         remove_tree(C + L"\\vu1");
         remove_tree(C + L"\\vu0");
         make_dirs(C + L"\\vu0");
-        const int vu = rebuild_vu_programs(elf, C + L"\\vu1");
+        const int vu = rebuild_vu_programs(elf, C + L"\\vu1", sdk_game);
         if (vu < 0) {
             say("error " + to_utf8(T(L"The disc's program is not the one this release was made for.", L"O programa do disco não é o desta versão.")));
             return kBuildWrongDisc;

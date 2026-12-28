@@ -2,8 +2,17 @@
 # the same ones and read what the game writes to keys.ini. One a line:
 #   flag <n> <keys.ini name> | English | Portuguese [| note in English | note in Portuguese]
 #   cheat <name in cheats.txt> <keys.ini name> | English | Portuguese [| note | nota]
+#   after the keys.ini name: R3, that button alone switches it too, while playing; normal, not a cheat for the achievements (cheats.txt says it too)
+#   voices <keys.ini name> | English | Portuguese [| note | nota]   (shown when there is another disc to take the spoken lines from)
+#   bonus <keys.ini name> | ...   (with those lines: the scenes that disc does not have keep the voices of this one)
 flag 2 film_skip | Skip films | Saltar filmes | Triangle (Y) twice while a film plays; nothing shows until the first press | Triângulo (Y) duas vezes durante o filme; nada aparece até à primeira vez
 flag 1 albhed_subtitles | Al Bhed subtitles translated | Legendas Al Bhed traduzidas | Al Bhed speech shown translated, in pink; your save keeps the primers you found | As falas em Al Bhed aparecem traduzidas, a rosa; o save fica com os primers que encontraste
+cheat noenc no_random_battles R3 normal | No random battles | Sem lutas aleatórias | As with the No Encounters armour; R3 (right stick) turns it on and off while you play | Como com a armadura No Encounters; o R3 (analógico direito) liga e desliga durante o jogo
+voices japanese_voices | Japanese voices | Vozes japonesas | The lines of the first Japanese disc, from the next one on; the texts stay as they are | As falas do primeiro disco japonês, a partir da próxima; os textos ficam como estão
+bonus english_bonus | English Audio for Bonus Content | Áudio inglês nos conteúdos bónus | The Dark Aeons only speak English; off, there are only subtitles | Os Dark Aeons só falam inglês; desligado, ficam só as legendas
 cheat ap2 cheat_ap2 | Double AP (cheat) | AP a dobrar (cheat) | A cheat on makes this run's achievements casual | Um cheat ligado torna casuais as conquistas desta sessão
 cheat apshare cheat_apshare | AP for the whole party (cheat) | AP para toda a equipa (cheat) | A cheat on makes this run's achievements casual | Um cheat ligado torna casuais as conquistas desta sessão
 cheat gil2 cheat_gil2 | Double gil (cheat) | Gil a dobrar (cheat) | A cheat on makes this run's achievements casual | Um cheat ligado torna casuais as conquistas desta sessão
+cheat bolts cheat_bolts | Lightning dodged by itself (cheat) | Raios evitados automaticamente (cheat) | A cheat on makes this run's achievements casual | Um cheat ligado torna casuais as conquistas desta sessão
+cheat butterflies cheat_butterflies | Butterfly hunt without a time limit (cheat) | Borboletas sem limite de tempo (cheat) | A cheat on makes this run's achievements casual | Um cheat ligado torna casuais as conquistas desta sessão
+cheat chocobo cheat_chocobo | Chocobo training: nothing hits you (cheat) | Treino do chocobo: nada te acerta (cheat) | A cheat on makes this run's achievements casual | Um cheat ligado torna casuais as conquistas desta sessão

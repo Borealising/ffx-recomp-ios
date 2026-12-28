@@ -13,24 +13,50 @@ the first time you play (and again after an update).
 
 You must have your own European .iso of Final Fantasy X, in any of its five languages: English SCES-50490,
 French SCES-50491, German SCES-50492, Italian SCES-50493 or Spanish SCES-50494. The game's dialogue, subtitles and
-menus are those of your disc.
-Put it in games\ffx (any file name: the launcher finds the .iso that is a European Final Fantasy X),
+menus are those of your disc. The Japanese Final Fantasy X International (SLPS-25088) works too: English voices, and the
+text in English or Japanese (Config, in the game's menu). As in Japan, circle confirms there and cross cancels.
+Put it in games\ffx (any file name: the launcher finds the .iso that is one of these),
 or keep it anywhere else and choose it in the launcher ("Disc image (.iso)").
-Other versions (for example the USA SLUS-20312) do not work with this build.
+The USA version (SLUS-20312) does not work with this build. The first Japanese one (2001, SLPS-25050) only gives its voices.
+
+
+Which disc for what
+-------------------
+One disc gives the texts, the menus and the subtitles. Only Japanese voices need a second one.
+
+  Texts in English                          SCES-50490
+  Texts in French                           SCES-50491
+  Texts in German                           SCES-50492
+  Texts in Italian                          SCES-50493
+  Texts in Spanish                          SCES-50494
+  Texts in Japanese (or English)            SLPS-25088, International
+
+  Voices in English                         on every one of those discs
+  Voices in Japanese                        add SLPS-25050, the first Japanese disc, from 2001
+
+Everything in Japanese, for example, is SLPS-25088 and SLPS-25050. Every disc of the texts has the Dark Aeons, Penance and the
+Expert Sphere Grid.
+
+All of it is in the launcher's Discs tab, which finds the discs by itself in games\ffx and beside the one in use. "Copy the Japanese
+voices to this PC" is needed once (about 700 MB): after it, that disc is not needed any more. The copy is for your own use: do not
+share it. The voices can also be changed while you play: F1 > Game options. What has no voice on that disc, such as the Fayth in
+the temples, is shown with its subtitles only. The scenes with the Dark Aeons came later and only exist with English voices:
+"English Audio for Bonus Content", right below the voices, lets you hear them; off, they have subtitles only too.
 
 
 How to play
 -----------
-Double-click "FFX Recomp.exe" (you can make a shortcut to it on the desktop). Its window has five tabs: Game (the disc image:
-the .iso in games\ffx, or click it to choose one in another folder; volume, Skip films, Al Bhed subtitles, cheats), Picture (preset,
-resolution, HD scenery (and, on slower cards, a button to make it all at once), HD 3D world, HD films (and a button to make them all at once), HD textures, anti-aliasing, picture look, text and menus, texture detail, distant
-textures), Display (frame rate, full screen, picture shape, Show FPS, Show VRAM), Controls (keys, button icons) and Advanced (graphics
+Double-click "FFX Recomp.exe" (you can make a shortcut to it on the desktop). Its window has eight tabs: Game (volume,
+Skip films, Al Bhed subtitles, No random battles, cheats), Discs (the voices, the language of the texts, and the disc image: the .iso in games\ffx, or click
+it to choose one in another folder), Picture (preset, resolution, picture look, anti-aliasing, text and menus, texture detail, distant
+textures), HD (HD scenery (and, on slower cards, a button to make it all at once), HD 3D world, HD films (and a button to make them
+all at once), HD letters, HD textures), Mods (the ones in the folder "mods"), Display (frame rate, full screen, picture shape, V-Sync, Show FPS, Show VRAM), Controls (keys, button icons) and Advanced (graphics
 API, graphics card). The three small bars beside an option say how much it asks of the graphics card: little, some or
 a lot. On the right it says what the setting in focus does and costs, the video memory of everything that is on (an estimate), and
 the resolution recommended for your graphics card; in the Picture and HD tabs also a piece of your last quick save (F5), enlarged, with
 each choice of that setting in turn (made on your PC the first time you open the tab: about half a minute, and only again after
 a new quick save). The flag at the top right chooses the language (English, Portuguese,
-French, Spanish, German, Italian); next to the version, "Check for updates" looks on GitHub for a newer one. At the bottom: "Play", and "Compile again" (builds the game again from
+French, Spanish, German, Italian, Japanese); next to the version, "Check for updates" looks on GitHub for a newer one. At the bottom: "Play", and "Compile again" (builds the game again from
 the disc, if something in recompdata was damaged). Tab / Shift+Tab or Page Up / Page Down change the tab.
 
 The first time, a small window builds the game for your PC before it starts: the game's program is read from your disc,
@@ -59,6 +85,7 @@ During the game
   what is not saved is lost; the memory card and achievements are kept).
 - F5: quick save state.   F8: load the last one. In the quick menu (F1), Quick load picks an older one (left / right),
   with a small picture of the moment it was saved.
+- R3 alone (the right stick pressed in): No random battles, on or off; a word on the screen says which.
 - F2: picture look.   F3: picture shape.   F6, or L3 alone on a controller: game speed (fast forward: 1x, 2x, 4x and back to 1x;
   while faster only the music plays, at its usual speed; the voices and effects are silent, and films too).   F11: full screen.   « (the key left of Backspace): show FPS.
 - Tutorials of the menus (for example the Sphere Grid one on the Al Bhed ship): Triangle / Y twice skips them too, on any
@@ -67,8 +94,14 @@ During the game
   Nothing shows when a film starts; the first press shows "Press [button] again to skip" for 5 seconds. Off: films play to the end.
 
 Cheats (launcher, and F1 › Game options while you play; off by default): Double AP, AP for the whole party (every character who has joined gets
-the AP of the battle, fighting or not), Double gil. The screen after a battle shows what you really get. Tick any number of them in the list.
-Achievements earned with a cheat on count as casual.
+the AP of the battle, fighting or not) and Double gil. The screen after a battle shows what you really get. And three for the hardest side quests:
+- Lightning dodged by itself (Thunder Plains): the character steps aside for each bolt, and the game counts them as always.
+- Butterfly hunt without a time limit (Macalania Woods): the clock stands still.
+- Chocobo training: nothing hits you (Calm Lands): the birds and the balls go through you. The balloons are still yours to catch.
+Tick any number of them in the list. Achievements earned with a cheat on count as casual.
+
+No random battles (launcher, F1 › Game options and RecompLauncher, off by default): walk around without being stopped, as with the No Encounters armour.
+The battles of the story stay, and achievements count as usual. While you play, R3 alone turns it on and off.
 
 Al Bhed subtitles translated (launcher, F1 › Game options and RecompLauncher, off by default): Al Bhed speech shows already translated, in the
 pink of learned letters, as with all 26 primers. Only what is shown changes: your save keeps the primers you found, and achievements count as usual.
@@ -82,7 +115,7 @@ Controls
   Change them in the launcher ("Controls": click a line, press the key) or in the quick menu ("Change keys").
 
 Default settings (also restored by "Default settings" in the quick menu):
-the preset for your PC (below), stretch, full screen on, volume 100%, button icons Auto, show FPS off, show VRAM off, graphics card
+the preset for your PC (below), 16:9 (16:10 on a screen of that shape or squarer, and on the Steam Deck), full screen on, volume 100%, button icons Auto, show FPS off, show VRAM off, graphics card
 Automatic. The resolution is on Auto: by your main screen's height (2x up to 900 lines, 3x up to 1200, 4x above) and by your graphics
 card (at most 2x inside the processor or with less than 4 GB, at most 3x with less than 8 GB, a step more than the screen needs with
 8 GB or more), and a step lower by itself if the card does not keep up.
@@ -92,7 +125,7 @@ Presets (launcher and F1 › Picture) set resolution, anti-aliasing, look, text,
 - Light: 2x, FXAA, sharp text, no HD. For graphics inside the processor and cards with less than 4 GB.
 - Balanced: 3x, SMAA, HD scenery. For the other dedicated cards.
 - Quality: 4x, SMAA, smooth distant textures, everything HD (scenery, 3D world, films) and 60 FPS. For cards with 8 GB or more.
-- Steam Deck: 2x, FXAA, sharp text, HD scenery: everything the Deck takes without giving anything up.
+- Steam Deck: 2x, FXAA, sharp text, HD scenery, a 16:10 picture: everything the Deck takes without giving anything up.
 Until you change something, the preset goes with your PC: with another screen, another card, or a card that did not keep up, the launcher
 picks again, tells you why, and can go back with one click. If the PC does not keep up with 60 FPS, or its card is not fast enough for
 the HD 3D world, only that is turned off, and it says so too. In the list, the one that fits your PC says "recommended". Changing one of
@@ -109,7 +142,9 @@ HD 3D world (launcher and F1 › Picture; in the Quality preset): the same for t
 objects. They are made while you play, from your own game. Only with a fast dedicated graphics card; the dark screen before a
 room can last up to 0.8 s longer. From 2x up. Where an HD texture pack has a picture, the pack's is used. It goes together with HD
 scenery: turning it on turns that on too. The menus go with it: faces, windows and arrows. Used from the next start.
-With HD scenery on, at 2x and up, the game's letters, numbers, subtitles and damage numbers are drawn again too, sharp at any size.
+HD letters (launcher, HD tab, and F1 › Picture): the game's letters, numbers, subtitles and damage numbers drawn again, sharp from 2x up,
+as wide as the game's own. They come with any of the HD options until you choose yourself: PS2 (the game's own, whatever else is in HD), HD, or
+HD, slim (narrower: the ones of version 1.0.13). Used at once.
 HD films (launcher and F1 › Picture; in the Quality preset): the films on the disc are small (640 x 416), full of compression noise, and most of
 them show stripes where something moves, because the disc mixes two pictures of the film in one. They are put back together, so fast
 scenes stay whole, and the graphics card cleans each picture and makes it larger while the film plays: four times
@@ -131,9 +166,10 @@ NVIDIA panel would give the game the graphics inside the processor); or choose a
 the processor while a dedicated card is there, the launcher asks before the game starts: play with it anyway, play with the
 dedicated card (recommended), or go back.
 
-Resolution (launcher and quick menu): Auto, or 1x (the console's) to 4x (1440p / 4K). Higher is sharper but needs more from the
-GPU; if the game slows down, choose a lower one. On Auto, if the card cannot keep up the game lowers the resolution one step
-by itself, says so, and remembers it. If you chose the resolution yourself and the card cannot keep up, it says once which
+Resolution (launcher and quick menu): Auto, or 1x (416 lines, the console's), 2x (832), 3x (1248: more than 1080p) or 4x (1664:
+between 1440p and 4K). Higher is sharper but needs more from the GPU; if the game slows down, choose a lower one. Auto keeps some
+of the card free for the heavy moments (spells, changes of camera): it gives 4x only to a fast one, and if the card cannot keep
+up the game lowers the resolution one step by itself, says so, and remembers it. If you chose the resolution yourself and the card cannot keep up, it says once which
 one to try (your choice is not changed).
 
 Show FPS (launcher, quick menu, or the « key): a small box in the top left corner with the frames per second, the frame time
@@ -152,6 +188,9 @@ graphics on a 60 Hz screen, but the dialogues can get out of sync.
 50 Hz on a 60 Hz screen: one picture in five is shown twice, so motion is a bit uneven. The game says so at the start; for
 smoother motion choose 60 FPS or 60 Hz in the launcher, or set the screen to 50 Hz if it can. The line refresh_note = off in
 recompdata\savefiles\keys.ini turns that note off.
+
+V-Sync (launcher and F1 › Display; on): only whole pictures go to the screen. Off, there is a little less delay, but the picture can look cut
+in two when it moves (tearing), most of all with an AMD card.
 
 Button icons (launcher and quick menu): Auto, PlayStation, Xbox, Nintendo or Keyboard. Auto shows what you are playing with: PlayStation buttons with a DualShock or
 DualSense, Nintendo ones with a Switch Pro Controller or Joy-Cons, Xbox buttons with any other controller, and your own keys when you play with the keyboard;
@@ -188,6 +227,14 @@ Tested with: "Final Fantasy X + International HD Textures" by IceBullet (Curse_A
 Unzip it and choose its "replacements" folder. It is a third-party pack, not part of FFX Recomp and not made for it:
 download it from its author's page, and support the author there if you like it.
 
+Mods
+----
+A mod changes the pictures of the game (characters, clothes, menus, portraits...), never your saves, the game itself or the achievements.
+1. Put each mod in a folder of its own inside "mods", beside FFX Recomp.exe (the launcher's Mods tab opens it: "Mods folder").
+2. In the Mods tab, switch Mods on. Each mod has its own switch there; F1 > Picture > Mods shows or hides them while you play.
+Texture packs made for PCSX2 work as they are. Mods made for the HD Remaster do not: that is another game, with other files.
+To make one, see mods\README.txt.
+
 Folders
 -------
 - FFX Recomp.exe         the launcher: settings, building the game, Play.
@@ -196,15 +243,19 @@ Folders
                          game's parts are on the disc (addresses only).
 - compiler\              the C++ compiler (LLVM-MinGW) that builds the game on your PC: do not delete.
 - games\ffx\             your .iso can go here.
+- mods\                  mods go here, each in its own folder.
 - recompdata\            everything the game and the launcher write (RecompLauncher uses the same folder):
     savefiles\           everything of yours, in one place (copy it to keep it):
       ffx.ps2            the memory card (the game's saves); backups in ffx.backups
       states\            the save states
       keys.ini           keys and options (the launcher and the quick menu write here)
+      achievements.txt   the achievements you have had, for the one that needs all the others
       logs\              a log of each session (for troubleshooting)
     launcher.ini         the launcher's own choices (disc image, 50 or 60 Hz, graphics API, HD textures)
-    build\               the game built for this PC (ps2run.exe) and build.log
-    cache\               the spells and effects compiled for this PC; made again if deleted
+    build\               the game built for this PC (ps2run.exe) and build.log; in build\kept the ones built for the last two other
+                         discs you used (about 540 MB each)
+    cache\               the spells and effects compiled for this PC; made again if deleted. In cache\voices the Japanese voices
+                         copied from their disc
   What an earlier version kept in savefiles\ or games\ffx is moved here when the launcher starts.
 
 Nothing needs to be installed on the PC. Code the first start did not find (if any) is translated while the game runs, once.
@@ -213,6 +264,49 @@ FFX Recomp needs a processor with AVX2 (about 2015 or later).
 
 What was added or changed in this recomp
 ----------------------------------------
+1.0.14
+- Much lighter to draw, above all the big effects (Demi, Ultima, the summons): a third to a half less work for the graphics card, and the same picture.
+- Smoother on slower processors: the drawing used to wait for the second showing of each picture, up to half of the time it had for the next one.
+- Resolution on Auto leaves the graphics card room for the heavy moments: 4x only on a fast one, and a step down when there is no room left. Changing the
+  resolution while you play no longer stops the picture for several seconds.
+- Fixed: 60 FPS that switched itself off after one long stop, until the next start.
+- Fixed, on AMD cards in Windows, in the first minutes after installing or updating: stops of up to a third of a second, and up to 10 GB of memory taken by the
+  card's driver, so that the game could close on a PC without that much free.
+- 16:9 and 16:10, real ones: the 3D scenes show more at both sides and nothing is stretched. In battle the menus and the turn order sit at the edges of the screen, the
+  menus and shops fill it with a margin at each side, and the Sphere Grid shows more of itself. Painted backgrounds and films are cut a little at the top and the
+  bottom to fill the screen. 16:10 is the shape of the Steam Deck's screen and of many laptops'. Launcher: Display > Picture shape; in the game: F3, or
+  F1 > Display. 4:3 and Stretch are still there.
+- The Japanese International disc (SLPS-25088) works: English voices, text in English or Japanese, 60 Hz, and everything else this version has. A mistake of that
+  first edition is mended: the scene of Dark Valefor in Besaid could stop for good. The way back into Home, through the Al Bhed at its door, is closed as in Europe.
+- Japanese voices, in the scenes and in battle, from your own copy of the first Japanese disc (2001, SLPS-25050), with the texts of any of the other discs. They are
+  copied to your PC once. Launcher: Discs; in the game: F1 > Game options.
+- The launcher has a Discs tab: the voices, the language of the texts, and which disc each one needs. Going back to a disc used before takes a second.
+- Cross-save: memory card saves work with every disc. The English, French, German, Italian, Spanish and International discs now show, load and save over
+  each other's saves. Each save keeps the name of the disc that made it, so it still opens there.
+- Letters and numbers in HD drawn again, with the width, the shapes and the raised look of the game's own; now a choice of their own (HD letters: PS2, HD or HD,
+  slim), used at once.
+- The names on the map of the airship are drawn again too, and the icons of the items and of the equipment are in HD whichever controller you play with.
+- Mods: a tab in the launcher and a folder, for mods that change the pictures of the game. Off by default.
+- The launcher and the quick menu in Japanese.
+- V-Sync, on by default, and fixed: on AMD cards in Windows the picture could look cut in two when it moved (tearing).
+- No random battles: a new option beside the Al Bhed subtitles, which R3 turns on and off while you play. It does not touch the achievements.
+- Three new cheats, for the hardest side quests: the lightning of the Thunder Plains, the butterfly hunt and the chocobo training. Off by default. Launcher: Game;
+  in the game: F1 > Game options.
+- A 42nd achievement, The Whole Story, for those who have all the others.
+- Achievements that came with the wrong thing or at the wrong moment, set right: Wing Chaser, Nemesis, Monster Maker, Break the Limit, Hidden Treasures,
+  Welcome to Luca, The Highroad, Temple Showdown, No Rest for the Wicked, The Mountain Pass and The Final Summoning.
+- Fixed: after "Restart the game" (F1), or after loading an older quick save, the picture could stay smoothed, cut or with shadows of earlier pictures if a film
+  had been shown before.
+- The disc image is read by a thread of its own: a slow PC no longer stands still for a moment as a place loads.
+- Fixed: choosing the disc of another language after the game was built. Play now builds the game again for that disc.
+- Fixed: with Direct3D 12 and the HD films on, the game closed as soon as it started.
+- Fixed: thin lines in the lists of items and beside the first logo, at 2x and up.
+- Fixed: at 60 FPS, two letters of the title jumped for an instant as they came in.
+- Fixed: after loading an older quick save (F8), a save made at a save sphere since then could show as an empty slot, and saving there
+  replaced it without asking.
+- Quick saves (F5) made with another language's disc no longer show up: they could stop the game. A quick save is the whole game as it
+  was at that moment, so it only works with its own disc.
+
 1.0.13
 - 60 FPS: new pictures in between the game's own; the game's speed, sound and voices stay as they are.
 - HD scenery: the painted backgrounds and crowds made sharper on your PC, from your own game.
@@ -271,8 +365,7 @@ What was added or changed in this recomp
 1.0.11
 - All five European discs work: English (SCES-50490), French (SCES-50491), German (SCES-50492), Italian (SCES-50493)
   and Spanish (SCES-50494). The game is in your disc's language; the launcher sees which disc it is and builds the game for it.
-  Each language keeps its own saves, as on the PS2 (a save shows up only with the disc it was made with). The Xbox controller of
-  the help pages is drawn in every language.
+  The Xbox controller of the help pages is drawn in every language.
 - The skip hint no longer shows at the Al Bhed Compilation Spheres (they are not tutorials).
 - Achievements: "A Bigger Board" unlocks right after you confirm the Expert Sphere Grid, and "Listen to My Story" when
   the FINAL FANTASY X logo appears after New Game (both used to wait for the first battle).
@@ -305,7 +398,7 @@ Graphics
 - Black square at the top left of the battle transition (shattering screen) fixed.
 - CGI movies smoothed at high resolution (they were blocks of 4x4 pixels).
 - HD texture packs stay on for the whole session (they used to be lost after Tidus' name screen until the game was restarted).
-- Resolution up to 4x, anti-aliasing options (FXAA, temporal, SMAA), picture shapes 4:3 / stretch.
+- Resolution up to 4x, anti-aliasing options (FXAA, temporal, SMAA), picture shapes 4:3 / 16:9 / 16:10 / stretch.
 - Xbox button icons (Auto / PlayStation / Xbox), including the help pages' controller and the battle order list.
 - RecompLauncher: one-click setup from your disc, settings on the game's page, save backups, and Recomp Achievements
   (achievements appear once the game's list is live in RecompLauncher; unlocks after loading a save state count as casual).
@@ -340,3 +433,4 @@ Special thanks
 --------------
 - VCKing, for all the testing on the Steam Deck.
 - TigaxPT, for his help with the project from the very beginning, including testing on Linux.
+- Dragonfury3000, for the support and the original idea.

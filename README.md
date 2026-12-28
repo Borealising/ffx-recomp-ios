@@ -7,17 +7,19 @@ Expert Sphere Grid), **in any of its five languages: English, French, German, It
 translated to native x86-64 code and its graphics are drawn by your GPU,
 aiming at a 1:1 experience of the original PS2 game, with fixes and options on top.
 
-**No game files are included.** You need your own disc image of the European release. The game is built for your PC from
+**No game files are included.** You need your own disc image of the European release, or of the Japanese International one. The game is built for your PC from
 your disc the first time you set it up.
 
 ## How to play
 
 **What you need**
 - Your own `.iso` of the European *Final Fantasy X*, in any of its five languages: English **SCES-50490**, French **SCES-50491**,
-  German **SCES-50492**, Italian **SCES-50493** or Spanish **SCES-50494**.
+  German **SCES-50492**, Italian **SCES-50493** or Spanish **SCES-50494**. The Japanese *Final Fantasy X International*
+  (**SLPS-25088**) works too, with English voices and the text in English or Japanese.
+- **For Japanese voices (optional):** your own `.iso` of the first Japanese *Final Fantasy X* (2001, **SLPS-25050**), besides one of the discs above. Only its voices are used, and only once:
+  the launcher copies them to your PC.
 - **Why not the USA disc?** It doesn't have the extra content (Dark Aeons, Penance, Expert Sphere Grid). The European discs do, so those
-  are the ones this project uses. The USA disc (SLUS-20312) and the original Japanese one do not work. The Japanese International disc
-  has the extra content too, but it is not supported yet.
+  are the ones this project uses. The USA disc (SLUS-20312) does not work.
 - Windows 10 or 11, 64-bit, a processor with AVX2 (about 2015 or later), a graphics card with Vulkan or Direct3D 12,
   and about 3 GB of free space for the build.
 - **Linux / Steam Deck:** works through Proton (tested with RecompLauncher on Linux). The first setup and the first Play take
@@ -42,32 +44,37 @@ Everything the game writes (memory card, settings, save states, logs, the build)
 
 ## Highlights
 
+- **English or Japanese voices**, with the texts of any of the discs above, changed at any moment.
+- **Cross-save between every disc:** the English, French, German, Italian, Spanish and Japanese International discs show, load
+  and save over each other's memory card saves. Start in one language and go on in another.
+- **Real 16:9 and 16:10:** the 3D scenes show more at both sides, and nothing is stretched. 16:10 is the shape of the Steam Deck's screen.
+  The original 4:3, or 4:3 stretched to fill the screen, are still there (F3).
 - **60 FPS (optional):** new pictures in between the game's own; the speed of the game, the sound and the voices stay as they are. For a
   dedicated graphics card. Almost complete: small glitches may still appear.
 - **HD (optional):** the painted scenery, the textures of the 3D world, the menus and the films are made sharper on your PC, from your
   own game, by small neural networks on your graphics card. The letters, numbers and subtitles are drawn again and stay sharp at any
   size. The 3D world and the films need a dedicated graphics card.
 - **Five languages:** play with the English, French, German, Italian or Spanish disc, with the game's dialogue, subtitles
-  and menus in your disc's language. The launcher sees which disc it is and builds the game for it. Each language keeps its own
-  saves, as on the PS2.
+  and menus in your disc's language. The launcher sees which disc it is and builds the game for it.
 - Up to 4x resolution, SMAA / FXAA / temporal anti-aliasing, sharp text and menus.
-- Picture shapes: the original 4:3, or stretched to fill the screen (F3).
 - 50 Hz (original PAL speed) or 60 Hz (the whole game 20% faster, as in the USA version).
 - Spells, summons and effects are compiled ahead of time from your disc: no pauses the first time they appear.
 - Al Bhed subtitles translated (optional): Al Bhed speech shows already translated (in pink, as with all primers), without touching your save's primers.
 - PCSX2 HD texture packs work as they are (see below).
+- **Mods (optional):** a tab in the launcher and a folder for mods that change the pictures of the game: characters, clothes, menus, portraits. Each one has its own switch.
 - Xbox, PlayStation or Nintendo button icons (automatic by controller), or your own keys when you play with the keyboard. The Nintendo
   layout (A confirms) is an option.
 - Controller vibration, quick menu (F1 or L3 + R3), save states (F5 / F8), restart the game from the quick menu.
-- Launcher and quick menu in English, Portuguese, French, Spanish, German and Italian.
+- Launcher and quick menu in English, Portuguese, French, Spanish, German, Italian and Japanese.
 - The launcher compares the choices of each picture option in a picture of your own game (your last quick save), made on your PC.
 - The launcher shows how heavy each option is for the graphics card, and the video memory of everything that is on.
 - Presets (Light 2x, Balanced 3x, Quality 4x, Steam Deck): the launcher picks the one for your PC the first time it opens, and says so if it has to change it; Texture detail; Show FPS / Show VRAM.
 - Game speed (fast forward) 2x to 4x from the quick menu, or F6 / L3 on a controller to go round 1x, 2x, 4x; the music keeps its usual speed.
 - Quick load in the quick menu: choose any of your quick saves, with a picture of each.
 - Skip menu tutorials with Triangle / Y twice, and films too with "Skip films" on (off by default).
-- Cheats in the launcher and the quick menu (off by default): Double AP, AP for the whole party, Double gil.
-- Supports Recomp Achievements.
+- No random battles (off by default): walk around without being stopped, as with the No Encounters armour. R3 turns it on and off while you play, and achievements count as usual.
+- Cheats in the launcher and the quick menu (off by default): Double AP, AP for the whole party, Double gil, and three for the hardest side quests: the lightning of the Thunder Plains dodged by itself, the butterfly hunt without a time limit, and a chocobo training where nothing hits you.
+- Supports Recomp Achievements: 42 of them, the last one for those who have all the others.
 
 See `README.txt` in the release for all options and the list of fixes.
 
@@ -81,11 +88,16 @@ Tested with **Final Fantasy X + International HD Textures** by **IceBullet** (Cu
 [the author's page](https://gbatemp.net/threads/final-fantasy-x-international-hd-textures.626332/).
 It is a third-party pack, not included and not made for FFX Recomp: download it from its author, and support the author there if you like it.
 
+## Mods
+
+Put each mod in a folder of its own inside `mods`, beside `FFX Recomp.exe`, and switch it on in the Mods tab of the launcher. Mods only change pictures:
+your saves, the game itself and the achievements stay the same. Mods made for the HD Remaster do not work here. To make one, see `mods\README.txt`.
+
 ## Source code
 
 The code FFX Recomp is built from is in this repository: the engine with the changes made for FFX Recomp
 (`framework/engines/ps2-native-recomp`), the launcher (`games/SCES-50490/launcher`), the build and packaging scripts, and the
-game's settings (entry addresses, the 16:9 patch, our own icons and achievement art). Nothing from the game is in it.
+game's settings (entry addresses, the 16:9 and 16:10 patches, our own icons and achievement art). Nothing from the game is in it.
 `BUILDING.md` explains how to build it.
 
 It is source-available, not open source: you may read it, build it and play it, and send fixes as pull requests. Sharing
@@ -95,6 +107,7 @@ changed versions or builds, or using it commercially, needs permission. The deta
 
 - **VCKing**, for all the testing on the Steam Deck.
 - **TigaxPT**, for his help with the project from the very beginning, including testing on Linux.
+- **Dragonfury3000**, for the support and the original idea.
 
 ## Credits
 

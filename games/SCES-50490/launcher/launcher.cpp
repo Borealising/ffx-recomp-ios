@@ -46,9 +46,9 @@ namespace gp = Gdiplus;
 // The launcher's language (2026-12-20: five): 0 English (the default, framework.md 4), 1 Portuguese, 2 French, 3 Spanish, 4 German.
 // T(en, pt) picks the text; French, Spanish, German and Italian (21/12) come from launcher_lang.inc by the English (the English when it is not there).
 static int g_lang = 0;
-static const int kLangCount = 6;   // 21/12: Italian
+static const int kLangCount = 7;   // 21/12: Italian; 27/12: Japanese
 static bool g_pt = false;   // g_lang == 1 (kept in step by set_lang)
-struct LangText { const wchar_t *en, *fr, *es, *de, *it; };
+struct LangText { const wchar_t *en, *fr, *es, *de, *it, *ja; };
 static const LangText kLangTexts[] = {
 #include "launcher_lang.inc"
 };
@@ -60,7 +60,7 @@ static const wchar_t *T(const wchar_t *en, const wchar_t *pt) {
         for (const LangText &t : kLangTexts) table[t.en] = &t;
     const auto at = table.find(en);
     if (at == table.end()) return en;
-    const wchar_t *s = g_lang == 2 ? at->second->fr : g_lang == 3 ? at->second->es : g_lang == 4 ? at->second->de : at->second->it;
+    const wchar_t *s = g_lang == 2 ? at->second->fr : g_lang == 3 ? at->second->es : g_lang == 4 ? at->second->de : g_lang == 5 ? at->second->it : at->second->ja;
     return s && *s ? s : en;
 }
 static bool g_lang_open = false;   // the language list is open (top right)
@@ -77,11 +77,11 @@ static int g_scenery_test = -1;     // (tests) no message boxes: how it ended
 static int g_card_pick = 1;
 static std::wstring g_card_weak, g_card_strong;
 static void set_lang(int l) { g_lang = (l % kLangCount + kLangCount) % kLangCount; g_pt = g_lang == 1; }
-static const char *lang_code(int l) { static const char *const k[] = {"en", "pt", "fr", "es", "de", "it"}; return k[(l % kLangCount + kLangCount) % kLangCount]; }
-static const wchar_t *lang_name(int l) { static const wchar_t *const k[] = {L"English", L"Portugu\u00eas", L"Fran\u00e7ais", L"Espa\u00f1ol", L"Deutsch", L"Italiano"}; return k[(l % kLangCount + kLangCount) % kLangCount]; }
+static const char *lang_code(int l) { static const char *const k[] = {"en", "pt", "fr", "es", "de", "it", "ja"}; return k[(l % kLangCount + kLangCount) % kLangCount]; }
+static const wchar_t *lang_name(int l) { static const wchar_t *const k[] = {L"English", L"Portugu\u00eas", L"Fran\u00e7ais", L"Espa\u00f1ol", L"Deutsch", L"Italiano", L"\u65e5\u672c\u8a9e"}; return k[(l % kLangCount + kLangCount) % kLangCount]; }
 static int lang_of(std::string v) {
     for (char &c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    static const char *const codes[] = {"en", "pt", "fr", "es", "de", "it"};
+    static const char *const codes[] = {"en", "pt", "fr", "es", "de", "it", "ja"};
     for (int l = 0; l < kLangCount; ++l) if (v.rfind(codes[l], 0) == 0) return l;
     if (v.rfind("english", 0) == 0) return 0;
     if (v.rfind("portugu", 0) == 0) return 1;
@@ -89,23 +89,31 @@ static int lang_of(std::string v) {
     if (v.rfind("span", 0) == 0 || v.rfind("espa", 0) == 0) return 3;
     if (v.rfind("germ", 0) == 0 || v.rfind("deut", 0) == 0) return 4;
     if (v.rfind("ital", 0) == 0) return 5;
+    if (v.rfind("japa", 0) == 0) return 6;
     return -1;
 }
 
 // The discs this program works with: the program the disc's SYSTEM.CNF boots, and the folder of sdk\game with its entry points and
 // patched instructions ("" is sdk\game itself).
-struct Disc { const char *program; const wchar_t *sdk; };
+struct Disc { const char *program; const wchar_t *sdk; const wchar_t *assets = L""; bool ntsc = false; };
+static bool ntsc_disc();   // the disc in use is a 60 Hz one (disc_of, below)
 #ifdef FFX_PAL
 // The five European discs (2026-12-22): the same game, menus and subtitles in one language each (the voices are English on all of
 // them). The French and Italian programs are the English one but for one word of data; the German and Spanish ones have 16 more
 // instructions (2 at 0x1CEAE8 and 14 at 0x2F7FC0, English addresses), so their entry points and patched instructions are moved to
 // match (sdk\game\de-es, made by scripts/shift_addresses.py). Their data and memory are where the English ones are.
-static const Disc kDiscs[] = {{"SCES_504.90", L""}, {"SCES_504.91", L""}, {"SCES_504.92", L"\\de-es"}, {"SCES_504.93", L""}, {"SCES_504.94", L"\\de-es"}};
+// The Japanese International disc (2026-12-27) is the same game too, in Japanese or English (chosen in it), at 60 Hz. Its program has everything in other places: it brings its own
+// entry points, patched instructions and vector programs (sdk\game\international), and its own rules of where the game keeps things (assets\international).
+static const Disc kDiscs[] = {{"SCES_504.90", L""}, {"SCES_504.91", L""}, {"SCES_504.92", L"\\de-es"}, {"SCES_504.93", L""}, {"SCES_504.94", L"\\de-es"},
+                              {"SLPS_250.88", L"\\international", L"international\\", true}};
 static const wchar_t *edition() {
+    if (ntsc_disc())
+        return T(L"Japanese International edition (NTSC)  ·  Dark Aeons, Penance, Expert Sphere Grid",
+                 L"Edição japonesa International (NTSC)  ·  Dark Aeons, Penance, Expert Sphere Grid");
     return T(L"European edition (PAL)  ·  International content: Dark Aeons, Penance, Expert Sphere Grid",
              L"Edição europeia (PAL)  ·  conteúdo da versão International: Dark Aeons, Penance, Expert Sphere Grid");
 }
-static const wchar_t *kWrongDisc = L"Final Fantasy X (Europe, SCES-50490 to SCES-50494)";
+static const wchar_t *kWrongDisc = L"Final Fantasy X (Europe, SCES-50490 to SCES-50494; Japan International, SLPS-25088)";
 #else
 static const Disc kDiscs[] = {{"SLUS_203.12", L""}};
 static const wchar_t *edition() { return T(L"North American edition (NTSC)", L"Edição norte-americana (NTSC)"); }
@@ -174,6 +182,20 @@ static const Disc *disc_of(const std::wstring &path) {
     return nullptr;
 }
 static bool right_disc(const std::wstring &path) { return disc_of(path) != nullptr; }
+// The one in use, nullptr before there is one (read once for each path: the window is drawn many times)
+static const Disc *the_disc() {
+    static std::wstring of;
+    static const Disc *disc = nullptr;
+    const std::wstring now = g_iso.empty() && g_disc.empty() ? std::wstring() : disc_arg();
+    if (now != of) of = now, disc = now.empty() ? nullptr : disc_of(now);
+    return disc;
+}
+static bool ntsc_disc() { const Disc *d = the_disc(); return d && d->ntsc; }
+// A file of rules about the game's memory: assets\<folder>\<file>, or the one of a disc that has everything elsewhere
+static std::wstring rules_file(const wchar_t *folder, const wchar_t *file) {
+    const Disc *d = the_disc();
+    return g_dir + L"\\assets\\" + (d && *d->assets ? std::wstring(d->assets) : std::wstring(folder) + L"\\") + file;
+}
 
 static std::wstring find_disc(std::wstring &others) {
     const std::wstring folder = g_dir + L"\\games\\ffx\\";
@@ -198,19 +220,22 @@ static std::wstring find_disc(std::wstring &others) {
 struct Settings {
     int look = 2;        // 0 crisp, 1 soft, 2 sharp
     int aa = 4;          // 0 off, 1 edges (FXAA), 2 temporal, 3 edges + temporal, 4 SMAA (the default), 5 SMAA + temporal
-    int shape = 1;       // 0 4:3, 1 stretch (the default; 16:9 is not offered)
+    int shape = 1;       // 0 4:3, 1 16:9 and 2 16:10 (drawn wider: patches/widescreen.toggles, assets/widescreen), 3 stretch
     int res = 0;         // the Resolution row: 0 Auto (by the screen), 1 to 4 = 1x to 4x (keys.ini "scale = auto" or the number)
     int text = 2;        // 0 soft, 1 sharp, 2 sharpest
     bool fullscreen = true;
     bool refresh_note = true;  // the game's note at the start on a 60 Hz screen with the game at 50 Hz (keys.ini "refresh_note"; Advanced)
     bool fps = false;    // the speed box in the game's corner (keys.ini "fps"; the quick menu's "Show FPS")
     bool vram = false;   // the video memory line in the game's corner (keys.ini "vram"; the quick menu's "Show VRAM"; 21/12)
+    bool vsync = true;   // whole pictures only on the screen (keys.ini "vsync"; the quick menu's "V-Sync"; a player with an AMD card saw them cut, 27/12)
     bool hd = false;     // the painted scenery made HD on this PC (keys.ini "hd_scenery"; gpu.cpp init_made), at 2x and up
     bool hd_auto = true; // ... as the graphics card asks (keys.ini "auto"): on, but off with integrated graphics; false once it was switched by hand
     bool detail = true;  // texture detail (on by default since 22/12): the last step brings out the textures' own detail (keys.ini "detail"; blit.wgsl detail_look)
     int distant = 0;     // distant textures: 0 normal, 1 smooth (keys.ini "distant_textures"; gs.wgsl MIN_FILTER, four reads of a texture seen small)
     bool world_hd = false;  // the textures of the 3D world made HD on this PC while playing (keys.ini "hd_world")
     bool film_hd = false; // the films through the network of the HD scenery (keys.ini "film_hd")
+    int letters = 0;           // the game's letters and numbers (keys.ini "hd_letters"; gpu.cpp load_letters): 0 the game's own, 1 drawn again, 2 the narrower ones of 1.0.13
+    bool letters_auto = true;  // ... with any of the HD options (keys.ini "auto"; letters_by_hd); false once it was switched by hand
     bool fps60 = false;  // the pictures in between, up to 60 a second (keys.ini "fps60"; the quick menu's "60 FPS")
     int rate = 0;        // what the Frame rate row shows (0: 50 Hz, 1: 60 FPS, 2: 60 Hz), from the two above and below, which are the ones written
     bool hz60 = false;   // the European disc only: 60 Hz (--ntsc); the default is 50 Hz (--pal), the original PAL speed
@@ -219,7 +244,12 @@ struct Settings {
     int icons = 0;       // the button icons in the game's prompts (keys.ini "icons"): 0 auto (what is being played with), 1 PlayStation, 2 Xbox, 3 Nintendo, 4 the keyboard's keys
     bool nintendo = true;  // with a Nintendo controller A, at the right, confirms, as in the game's Switch version (keys.ini "nintendo_layout"); off: B, at the bottom
     bool film_skip = false;    // films can be skipped (keys.ini "film_skip"; host flag 2, which the game's window reads: options.txt)
+    bool bonus_en = false;     // with the Japanese voices, the scenes that only have English ones (the Dark Aeons) are heard in English (keys.ini "english_bonus"; Discs; F1): the user's request, 27/12
+    int voices = 0;            // the voices: 0 English, 1 Japanese, those of the first Japanese disc (keys.ini "japanese_voices"; the quick menu's Game options; Discs)
+    bool ja_text = false;      // the International disc was chosen for its Japanese texts: a new game's first questions are in Japanese (launcher.ini "text")
     bool albhed_text = false;  // Al Bhed subtitles translated (keys.ini "albhed_subtitles"; host flag 1, patches/widescreen.toggles: shown only, the save keeps its primers)
+    bool mods = false;   // the mods of the folder "mods" (keys.ini "mods"; the quick menu's "Mods"; mods.inc)
+    bool no_battles = false;   // no random battles, as with the game's own No Encounters (keys.ini "no_random_battles"; the rule "noenc" of cheats.txt; R3 switches it while playing): the achievements stay normal
     int cheats = 0;      // the Cheats switched on, one bit each (kCheats; keys.ini "cheat_<name> = on"; the game gets them in PS2_CHEATS)
     bool update_check = true;  // once a day, a look on GitHub for a newer version (launcher.ini "update_check"; Advanced)
     bool deck = false;   // the Steam Deck preset is the one chosen (keys.ini "preset = deck"): Light's resolution, edges and text, and the rest as the Deck can take it (deck_rest)
@@ -231,8 +261,11 @@ static const CheatInfo kCheats[] = {
     {"ap2", L"Double AP", L"AP a dobrar"},
     {"apshare", L"AP for the whole party", L"AP para toda a equipa"},
     {"gil2", L"Double gil", L"Gil a dobrar"},
+    {"bolts", L"Lightning dodged by itself", L"Raios evitados automaticamente"},
+    {"butterflies", L"Butterfly hunt without a time limit", L"Borboletas sem limite de tempo"},
+    {"chocobo", L"Chocobo training: nothing hits you", L"Treino do chocobo: nada te acerta"},
 };
-static const int kCheatCount = 3;   // (all the Al Bhed Primers, up to 1.0.12: gone, "Al Bhed subtitles translated" does it without touching the save or the achievements)
+static const int kCheatCount = 6;   // (all the Al Bhed Primers, up to 1.0.12: gone, "Al Bhed subtitles translated" does it without touching the save or the achievements)
 static std::wstring g_textures;  // the folder of an HD texture pack (its textures_index.tsv), empty: none (PS2_TEX_OVERRIDE_DIR)
 static const int kScales[] = {1, 2, 3, 4};  // (6x is gone: the battle's entry stuttered there)
 static const int kScaleCount = 4;
@@ -271,6 +304,21 @@ static int screen_scale() { return scale_for(screen_lines()); }
 static bool processor_graphics();   // the game will draw on integrated graphics (below, with the list of cards)
 static bool on_deck();              // ... on a Steam Deck's
 static int card_scale();            // the highest resolution Auto gives on the card the game will use
+static int kept_scale();            // ... and the one the preset of this PC goes by: a step taken only to leave room for the heavy moments takes nothing else away
+// The wide picture for this screen: 16:10 on one that is not as wide as 16:9 (many laptops), and always on a Steam Deck (its own screen, though it may be on a television now); else 16:9. The game does the
+// same (window.cpp default_shape). FFX_SCREEN_SHAPE=<width>x<height> (tests): a screen of that shape
+static int own_shape() {
+    static Kept<int> k;
+    return k.get([] {
+        DEVMODEW dm{};
+        dm.dmSize = sizeof dm;
+        unsigned w = 0, h = 0;
+        if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm)) w = dm.dmPelsWidth, h = dm.dmPelsHeight;
+        wchar_t t[32];
+        if (GetEnvironmentVariableW(L"FFX_SCREEN_SHAPE", t, 32)) std::swscanf(t, L"%ux%u", &w, &h);
+        return on_deck() || (h && w * 100 < h * 169) ? 2 : 1;
+    });
+}
 static bool hd_by_card() { return !processor_graphics() || on_deck(); }   // HD scenery on "auto": on, but not on integrated graphics; a Deck's is fast enough to make it (the game does the same, gpu.cpp init_made)
 // what Auto gives: by the screen and the card (the game does the same, window.cpp auto_scale; the card's part comes from here, PS2_SCALE_CARD)
 static int auto_scale() { static Kept<int> k; return k.get([] { return std::min(screen_scale(), card_scale()); }); }
@@ -284,7 +332,19 @@ static int scale_index() { return g_set.res >= 1 && g_set.res <= kScaleCount ? g
 struct Preset { int scale, aa, look, text; bool hd, world, film; int distant; bool fps60; };   // scale: index in kScales; aa, look, text, distant as in Settings
 static const Preset kPresets[4] = {{1, 1, 2, 1, false, false, false, 0, false}, {2, 4, 2, 2, true, false, false, 0, false}, {3, 4, 2, 2, true, true, true, 1, true}, {1, 1, 2, 1, true, false, false, 0, false}};
 static const int kPresetDeck = 3, kPresetCustom = 4;
-static int pc_preset() { return on_deck() ? kPresetDeck : std::clamp(auto_scale() - 1, 0, 2); }   // the one for this PC's screen and card
+static int pc_preset() {   // the one for this PC's screen and card
+    static Kept<int> k;
+    return on_deck() ? kPresetDeck : k.get([] { return std::clamp(std::min(screen_scale(), kept_scale()) - 1, 0, 2); });
+}
+static const wchar_t *preset_text(int p) {   // its name, this PC's own one with the resolution that Auto gives (Quality on a card that 4x leaves without room says 3x)
+    static std::wstring s[3];
+    const wchar_t *const t = p == 0 ? T(L"Light (2x)", L"Leve (2x)") : p == 1 ? T(L"Balanced (3x)", L"Equilibrado (3x)") : p == 2 ? T(L"Quality (4x)", L"Qualidade (4x)") : L"Steam Deck";
+    if (p < 0 || p > 2 || p != pc_preset() || auto_scale() == kPresets[p].scale) return t;
+    const std::wstring was = std::to_wstring(kScales[kPresets[p].scale]) + L"x";
+    s[p] = t;
+    if (const size_t at = s[p].find(was); at != std::wstring::npos) s[p].replace(at, was.size(), std::to_wstring(kScales[auto_scale()]) + L"x");
+    return s[p].c_str();
+}
 // What this PC does not keep up with is left out of its preset, and the rest of it stays (the user's rule, 26/12: a strong PC has everything on): 60 FPS (the game says so in auto_60fps.txt) and the HD 3D world
 // (the game measures the card, and only a fast one can). g_without_*: what it went without when it was written (launcher.ini "preset_without"), only while the settings are read.
 static bool no_60();
@@ -305,12 +365,18 @@ static int current_preset() {
         if (preset_fits(p)) return p;
     return kPresetCustom;
 }
+static int shown_preset() {   // ... as the player sees it: this PC's own one only with what Auto gives (4x picked by hand where Auto gives 3x is a choice of his own)
+    const int p = current_preset();
+    return p == pc_preset() && scale_index() != auto_scale() ? kPresetCustom : p;
+}
 static void take_preset(int p) {   // all of it but the resolution
     const Preset &k = kPresets[p];
     g_set.aa = k.aa, g_set.look = k.look, g_set.text = k.text, g_set.distant = k.distant, g_set.detail = true;
     g_set.hd = k.hd, g_set.hd_auto = k.hd == hd_by_card();
     g_set.world_hd = k.world && !on_deck() && !no_world(), g_set.film_hd = k.film && !on_deck();
     g_set.deck = p == kPresetDeck;
+    if (g_set.deck) g_set.vsync = true;
+    if (g_set.deck && on_deck()) g_set.shape = 2;   // (its screen's)
     g_set.fps60 = k.fps60 && !no_60();
     if (g_set.fps60 || g_set.deck) g_set.hz60 = false;   // (one or the other)
 }
@@ -322,6 +388,9 @@ static void apply_preset(int p) {
     g_set.res = p == pc_preset() ? 0 : kPresets[p].scale + 1;   // (this PC's own: Auto, which steps down by itself when the card does not keep up)
 }
 static int g_preset_shown = kPresetCustom;   // what the Preset row shows (all_rows)
+static bool g_mods_read = false, g_mods_heavy = false;   // the mods were looked for (mods.inc); there are thousands of files, read again less often
+static std::string mods_off_line();
+static bool letters_by_hd() { return g_set.hd || g_set.world_hd || g_set.film_hd || !g_textures.empty(); }   // HD letters on "auto" (the game does the same, gpu.cpp load_letters)
 // The defaults: the preset of this PC, with the resolution on Auto
 static Settings default_settings() {
     Settings d;
@@ -330,7 +399,8 @@ static Settings default_settings() {
     d.hd = k.hd, d.hd_auto = k.hd == hd_by_card();
     d.world_hd = k.world && !no_world(), d.film_hd = k.film;
     d.fps60 = k.fps60 && !no_60(), d.rate = d.fps60 ? 1 : 0;
-    d.deck = on_deck();
+    d.deck = on_deck(), d.shape = own_shape();
+    d.letters = letters_by_hd();   // (they go with the HD options as they are now)
     return d;
 }
 
@@ -439,6 +509,200 @@ static std::string ini_set(const std::string &text, const std::string &name, con
 }
 #include "build_game.inc"
 
+#ifdef FFX_PAL
+// ---- the discs this PC has (the Discs tab, 2026-12-27): the language of the texts is a disc, and the voices can be those of another one, the first Japanese disc (engine voices.cpp). The images are
+// found by themselves, in games\ffx and beside the ones in use: at the start, and again every few seconds while the tab is open (WM_TIMER). Only an image with the size of one of these discs, or
+// with the game's name, is opened: a folder can have hundreds of games.
+constexpr int kInternational = 5, kFirstJapanese = 6;   // (the numbers of kDiscs, and after them the first Japanese disc: only its voices are used)
+static const wchar_t *const kDiscNames[] = {L"Final Fantasy X (Europe, SCES-50490)", L"Final Fantasy X (France, SCES-50491)", L"Final Fantasy X (Germany, SCES-50492)", L"Final Fantasy X (Italy, SCES-50493)",
+                                            L"Final Fantasy X (Spain, SCES-50494)", L"Final Fantasy X International (Japan, SLPS-25088)", L"Final Fantasy X (Japan, 2001, SLPS-25050)"};
+static const wchar_t *const kSerials[] = {L"SCES-50490", L"SCES-50491", L"SCES-50492", L"SCES-50493", L"SCES-50494", L"SLPS-25088", L"SLPS-25050"};
+static std::wstring g_voices_iso;   // the image of the first Japanese disc, when it was chosen by hand (launcher.ini "voices_iso")
+static bool g_voices_new = false;   // Recomp Launcher gives it for the first time (--voices=, an add-on of its setup): the voices go to Japanese, which is what it was given for (load_settings)
+static int kind_of(const std::wstring &path) {
+    const std::string boot = boot_line(path);
+    for (int i = 0; i < static_cast<int>(sizeof kDiscs / sizeof *kDiscs); ++i)
+        if (boot.find(kDiscs[i].program) != std::string::npos) return i;
+    return boot.find("SLPS_250.50") != std::string::npos ? kFirstJapanese : -1;
+}
+struct HaveDisc { std::wstring path; int kind; };
+static std::wstring folder_of(const std::wstring &path) {
+    const size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? std::wstring() : path.substr(0, slash + 1);
+}
+static const std::vector<HaveDisc> &have_discs(bool again = false) {
+    static std::vector<HaveDisc> found;
+    static std::map<std::wstring, std::pair<ULONGLONG, int>> known;   // of each image: its size and time in one number, and which disc it is
+    static const ULONGLONG sizes[] = {4598169600ull, 4598792192ull, 4600725504ull, 4598693888ull, 4600692736ull, 4527521792ull, 4584144896ull};
+    static bool looked = false;
+    if (looked && !again) return found;
+    looked = true;
+    std::vector<std::wstring> folders = {g_dir + L"\\games\\ffx\\"};
+    for (const std::wstring &p : {folder_of(g_iso), folder_of(g_voices_iso)})
+        if (!p.empty() && std::find(folders.begin(), folders.end(), p) == folders.end()) folders.push_back(p);
+    found.clear();
+    for (const std::wstring &folder : folders) {
+        WIN32_FIND_DATAW fd;
+        const HANDLE h = FindFirstFileW((folder + L"*.iso").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            const ULONGLONG bytes = (static_cast<ULONGLONG>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+            const std::wstring path = folder + fd.cFileName;
+            std::wstring low = fd.cFileName;
+            for (wchar_t &c : low) c = static_cast<wchar_t>(std::towlower(c));
+            const bool named = low.find(L"final fantasy") != std::wstring::npos || low.find(L"ffx") != std::wstring::npos || low.find(L"final_fantasy") != std::wstring::npos || path == g_iso || path == g_voices_iso;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (!named && std::find(std::begin(sizes), std::end(sizes), bytes) == std::end(sizes))) continue;
+            const ULONGLONG mark = bytes ^ (static_cast<ULONGLONG>(fd.ftLastWriteTime.dwHighDateTime) << 32) ^ fd.ftLastWriteTime.dwLowDateTime;
+            auto &k = known[path];
+            if (k.first != mark) k = {mark, kind_of(path)};
+            if (k.second >= 0) found.push_back({path, k.second});
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    return found;
+}
+static const HaveDisc *have_kind(int kind) {
+    for (const HaveDisc &d : have_discs())
+        if (d.kind == kind) return &d;
+    return nullptr;
+}
+static int disc_now() { const Disc *d = the_disc(); return d ? static_cast<int>(d - kDiscs) : -1; }
+// ---- the Japanese voices: read from their disc, or from a copy of only them in cache\voices
+static std::wstring voices_copy() { return g_data + L"\\cache\\voices\\japanese.bin"; }
+static bool voices_copied() { return exists(voices_copy()); }
+static std::wstring voices_source() {
+    if (voices_copied()) return voices_copy();
+    if (!g_voices_iso.empty() && exists(g_voices_iso)) return g_voices_iso;
+    const HaveDisc *d = have_kind(kFirstJapanese);
+    return d ? d->path : std::wstring();
+}
+static std::atomic<int> g_copying{-1};       // how much is copied, in thousandths; -1: nothing is being copied
+static std::atomic<int> g_copy_failed{0};    // 1 no space, 2 the image could not be read or the copy written
+static std::atomic<bool> g_game_on{false};   // the game is running: the copy goes on behind it, with the disk's lowest priority
+// The copy (engine voices.cpp reads it): "PS2VOICE", how many files, for each its group, its number, its first sector here and its bytes; then the files, each from the start of a sector. The spoken
+// lines are the groups of files 25 (the index of all lines and the scenes) and 27 of the disc's own list; the shouts of a battle one more file; and a bank of effects with voices in it goes as a file
+// of its own, 0x8000 | its group and its number (assets\voices\voices.txt says which: "shouts", "banks").
+static int copy_voices(const std::wstring &from, const std::wstring &to) {
+    const HANDLE f = CreateFileW(from.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return 2;
+    struct Close { HANDLE h; ~Close() { CloseHandle(h); } } close_f{f};
+    unsigned char head[32];
+    if (!read_at(f, 279ull * 2048, head, sizeof head) || le32(head + 8) != 279 || le32(head + 12) != 48) return 2;
+    const unsigned list_bytes = le32(head + 20), group_bytes = le32(head + 28);
+    if (list_bytes < 1024 || list_bytes > (1u << 20) || group_bytes < 64 || group_bytes > 4096) return 2;
+    std::vector<unsigned char> list(list_bytes), groups(group_bytes);
+    if (!read_at(f, le32(head + 16) * 2048ull, list.data(), list_bytes) || !read_at(f, le32(head + 24) * 2048ull, groups.data(), group_bytes)) return 2;
+    const auto first_of = [&](unsigned g) { return static_cast<int>(static_cast<short>(groups[g * 2] | groups[g * 2 + 1] << 8)); };
+    struct Part { unsigned group, file, sector, bytes; };
+    std::vector<Part> parts;
+    unsigned long long total = 0;
+    for (const unsigned g : {25u, 27u}) {
+        const int start = first_of(g);
+        int end = static_cast<int>(list_bytes / 4) - 1;
+        for (unsigned k = 0; k < group_bytes / 2; ++k)
+            if (first_of(k) > start) end = std::min(end, first_of(k));
+        for (int k = start; start >= 0 && k < end; ++k) {
+            const unsigned e = le32(&list[static_cast<size_t>(k) * 4]), n = le32(&list[static_cast<size_t>(k) * 4 + 4]);
+            if ((e & 0x800000u) || (n & 0x3FFFFFu) <= (e & 0x3FFFFFu)) continue;
+            const unsigned bytes = ((n & 0x3FFFFFu) - (e & 0x3FFFFFu)) * 2048 - (e >> 24) * 8;
+            parts.push_back({g, static_cast<unsigned>(k - start), e & 0x3FFFFFu, bytes}), total += (bytes + 2047) / 2048 * 2048ull;
+        }
+    }
+    const auto place = [&](unsigned g, unsigned file, unsigned &sector, unsigned &bytes) {   // a file of a group, by its number
+        if (g >= group_bytes / 2 || first_of(g) < 0) return false;
+        const size_t k = static_cast<size_t>(first_of(g)) + file;
+        if (k + 1 >= list_bytes / 4 || (le32(&list[k * 4]) & 0x800000u)) return false;
+        sector = le32(&list[k * 4]) & 0x3FFFFFu;
+        const unsigned next = le32(&list[k * 4 + 4]) & 0x3FFFFFu;
+        if (next <= sector) return false;
+        bytes = (next - sector) * 2048 - (le32(&list[k * 4]) >> 24) * 8;
+        return true;
+    };
+    const auto add_part = [&](const Part &p) { parts.push_back(p), total += (p.bytes + 2047) / 2048 * 2048ull; };
+    const std::string rules = read_text(rules_file(L"voices", L"voices.txt"));
+    for (size_t at_line = 0; at_line < rules.size();) {
+        size_t end = rules.find('\n', at_line);
+        if (end == std::string::npos) end = rules.size();
+        const std::string line = rules.substr(at_line, end - at_line);
+        at_line = end + 1;
+        unsigned g = 0, a = 0, b = 0, sector = 0, bytes = 0;
+        int used = 0;
+        if (std::sscanf(line.c_str(), "shouts %u %u", &g, &a) == 2) {
+            if (std::none_of(parts.begin(), parts.end(), [&](const Part &p) { return p.group == g && p.file == a; }) && place(g, a, sector, bytes)) add_part({g, a, sector, bytes});
+        } else if (std::sscanf(line.c_str(), "banks %u %u %u%n", &g, &a, &b, &used) == 3) {
+            unsigned where = 0, all = 0;
+            if (!place(g, a, sector, bytes) || !place(g, b, where, all) || bytes > (1u << 20)) continue;
+            std::vector<unsigned char> index(bytes);
+            if (!read_at(f, sector * 2048ull, index.data(), bytes)) return 2;
+            for (const char *c = line.c_str() + used; *c;) {
+                char *after = nullptr;
+                const unsigned long k = std::strtoul(c, &after, 10);
+                if (after == c) break;
+                c = after;
+                if (k * 4 + 4 > bytes || le32(&index[k * 4]) == 0xFFFFFFFFu) continue;
+                const unsigned first = le32(&index[k * 4]);
+                unsigned next = all / 2048;
+                for (size_t i = 0; i + 4 <= bytes; i += 4)
+                    if (const unsigned v = le32(&index[i]); v != 0xFFFFFFFFu && v > first) next = std::min(next, v);
+                if (next > first && next - first <= 4096) add_part({0x8000u | g, static_cast<unsigned>(k), where + first, (next - first) * 2048});
+            }
+        }
+    }
+    if (parts.size() < 20 || parts.size() > 300) return 2;
+    make_dirs(folder_of(to).substr(0, folder_of(to).size() - 1));
+    ULARGE_INTEGER room{};
+    if (GetDiskFreeSpaceExW(folder_of(to).c_str(), &room, nullptr, nullptr) && room.QuadPart < total + (64ull << 20)) return 1;
+    const std::wstring part_name = to + L".part";
+    HANDLE o = CreateFileW(part_name.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (o == INVALID_HANDLE_VALUE) return 2;
+    std::vector<unsigned char> top((12 + parts.size() * 16 + 2047) / 2048 * 2048);
+    const auto put = [&](size_t at, unsigned v) { for (int i = 0; i < 4; ++i) top[at + static_cast<size_t>(i)] = static_cast<unsigned char>(v >> (8 * i)); };
+    std::memcpy(top.data(), "PS2VOICE", 8), put(8, static_cast<unsigned>(parts.size()));
+    unsigned at = static_cast<unsigned>(top.size() / 2048);
+    for (size_t i = 0; i < parts.size(); ++i) put(12 + i * 16, parts[i].group), put(16 + i * 16, parts[i].file), put(20 + i * 16, at), put(24 + i * 16, parts[i].bytes), at += (parts[i].bytes + 2047) / 2048;
+    DWORD got = 0;
+    bool ok = WriteFile(o, top.data(), static_cast<DWORD>(top.size()), &got, nullptr) && got == top.size();
+    std::vector<unsigned char> buffer(4u << 20);
+    unsigned long long done = 0;
+    bool behind = false;
+    for (const Part &p : parts)
+        for (unsigned long long k = 0, n = (p.bytes + 2047) / 2048 * 2048ull; ok && k < n; k += buffer.size()) {
+            if (g_game_on && !behind) behind = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0;
+            const DWORD now = static_cast<DWORD>(std::min<unsigned long long>(buffer.size(), n - k));
+            ok = read_at(f, p.sector * 2048ull + k, buffer.data(), now) && WriteFile(o, buffer.data(), now, &got, nullptr) && got == now;
+            done += now, g_copying = static_cast<int>(done * 1000 / total);
+        }
+    ok = FlushFileBuffers(o) && ok;
+    CloseHandle(o);
+    if (ok) ok = MoveFileExW(part_name.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    if (!ok) DeleteFileW(part_name.c_str());
+    return ok ? 0 : 2;
+}
+static void start_copying() {
+    const std::wstring from = voices_source();
+    if (g_copying >= 0 || voices_copied() || from.empty()) return;
+    g_copying = 0;
+    std::thread([from, to = voices_copy()] { const int r = copy_voices(from, to); g_copy_failed = r, g_copying = -1; }).detach();
+}
+#else
+static void start_copying() {}
+static bool voices_copied() { return false; }
+#endif
+
+// The disc Recomp Launcher gives (--game=...), unless another one was chosen in this window since it last gave the same (launcher.ini "given"): the player's last choice counts
+static void load_iso();
+static void save_iso();
+static std::wstring launcher_ini();
+static void take_game(const std::wstring &given) {
+    std::string raw;
+    const std::string ini = read_text(launcher_ini());
+    const bool same = ini_get_raw(ini, "given", raw) && from_utf8(raw) == given;
+    g_iso.clear(), load_iso();
+    if (same && (!g_iso.empty() || (!g_disc.empty() && ini_get_raw(ini, "iso", raw) && raw == "folder"))) return;
+    g_iso = given, save_iso();
+    if (!same) write_text(launcher_ini(), ini_set(read_text(launcher_ini()), "given", "given = " + to_utf8(given)));
+}
+
 // The game keeps keys.ini, its save states and its logs next to the memory card: all of the player's files are in recompdata\savefiles
 // (framework.md 3.4; Recomp Launcher backs that folder up).
 static std::wstring keys_path() { return saves_dir() + L"\\keys.ini"; }
@@ -461,12 +725,28 @@ static void move_to_savefiles() {
     }
 }
 static std::wstring launcher_ini() { return g_data + L"\\launcher.ini"; }
-// the game's program is built for this release (recompdata\build\program.ok), and with the disc's effects compiled too (ok)
+// The program in the disc in use, as a build's stamp names it (build_game.inc build_stamp): the game is translated from it, and another language's disc has another one (read once for each path)
+static const std::string &disc_stamp() {
+    static std::wstring of;
+    static std::string stamp;
+    const std::wstring now = g_iso.empty() && g_disc.empty() ? std::wstring() : disc_arg();
+    if (now == of) return stamp;
+    of = now, stamp.clear();
+    std::vector<unsigned char> elf;
+    const Disc *disc = now.empty() ? nullptr : disc_of(now);
+    if (disc && read_disc_file(now, disc->program, elf)) {
+        char text[24];
+        std::snprintf(text, sizeof text, " elf:%08X", crc32_of(elf.data(), elf.size()));
+        stamp = text;
+    }
+    return stamp;
+}
+// the game's program is built for this release and this disc (recompdata\build\program.ok), and with the disc's effects compiled too (ok)
 static bool built_for_release(const std::wstring &marker) {
     std::string id = read_text(g_dir + L"\\sdk\\build_id");
     while (!id.empty() && (id.back() == '\n' || id.back() == '\r' || id.back() == ' ')) id.pop_back();
     const std::string s = read_text(marker);
-    return !id.empty() && s.compare(0, id.size(), id) == 0 && exists(game_program());
+    return !id.empty() && s.compare(0, id.size(), id) == 0 && s.find(disc_stamp()) != std::string::npos && exists(game_program());   // (a disc that cannot be read has no stamp: any will do)
 }
 static bool program_built() { return built_for_release(build_dir() + L"\\program.ok"); }
 static bool fully_built() { return built_for_release(build_dir() + L"\\ok") && effects_compiled(cache_dir()); }   // and the effects really there (build_game.inc)
@@ -546,7 +826,7 @@ static const std::vector<Card> &cards() {
     if (!std::wcscmp(test, L"deck")) return list.push_back({L"AMD Custom GPU 0932 (RADV VANGOGH)", 6101, 6101, true, true}), list;
     for (const auto &[name, card] : {std::pair<const wchar_t *, Card>{L"chip", {L"Intel(R) UHD Graphics 620", 8200, 128, true}}, {L"small", {L"NVIDIA GeForce GTX 1050", 1978, 1978, false}}, {L"four", {L"NVIDIA GeForce GTX 1050", 4007, 4007, false}}, {L"mx", {L"NVIDIA GeForce MX450", 4100, 4100, false}},
                                      {L"four2", {L"NVIDIA GeForce GTX 1650", 3935, 3935, false}}, {L"four3", {L"AMD Radeon RX 5500 XT", 4059, 4059, false}}, {L"four4", {L"Radeon RX 550 / 550 Series", 4068, 4068, false}},
-                                     {L"mid", {L"NVIDIA GeForce GTX 1660 SUPER", 5991, 5991, false}}, {L"fast", {L"NVIDIA GeForce GTX 1070", 8082, 8082, false}}})   // (and others' only card)
+                                     {L"mid", {L"NVIDIA GeForce GTX 1660 SUPER", 5991, 5991, false}}, {L"fast", {L"NVIDIA GeForce GTX 1070", 8082, 8082, false}}, {L"amd8", {L"AMD Radeon RX 6600 XT", 8176, 8176, false}}})   // (and others' only card)
         if (!std::wcscmp(test, name)) return list.push_back(card), list;
     std::string said;
     using Create = HRESULT(WINAPI *)(REFIID, void **);
@@ -612,6 +892,7 @@ static void keep_60(bool on) {   // launcher.ini: the player wants 60 FPS even s
     if (on || ini_get(l, "keep_60", v)) write_text(launcher_ini(), ini_set(l, "keep_60", on ? "keep_60 = on" : "keep_60 = off")), ++g_files;
 }
 static bool slow_card();   // the game has measured it, and it is not fast enough for the HD 3D world (below)
+static bool full_at_4x();   // ... and 4x leaves it no room for the heavy moments (gpu.cpp card_measured)
 static bool no_world() { return slow_card(); }
 // Small cards of their own that also come with 4 GB: 3x is too much for them. Measured on a player's GTX 1050 of 4 GB (issue #3): 10.8 ms a picture at 2x and 14.9 in the heavy moments, so about 20 and 28 at 3x, and the game
 // gives 20 at 50 Hz. The model has to end where the name does or before a letter ("RX 550" is not an RX 5500).
@@ -631,11 +912,14 @@ static int card_class() {
     return !c ? kScaleCount - 1 : c->inside || c->own_mb < 3700 || (c->own_mb < 4500 && small_card(c->name)) ? 1 : c->own_mb < 7600 || (slow_card() && no_60()) ? 2 : 3;
 }
 static bool strong_card() { return used_card() && card_class() == 3; }
-static int card_scale() {
+static int learnt_scale(const char *what) {   // "max 2": the game was too slow above it; "room 3": it was not, but the heavy moments were (27/12, window.cpp room_second)
     const std::string t = read_text(saves_dir() + L"\\auto_resolution.txt");
-    const size_t at = t.find("\nmax ");
-    return at == std::string::npos ? card_class() : std::min(card_class(), std::clamp(std::atoi(t.c_str() + at + 5), 1, kScaleCount) - 1);
+    const size_t at = t.find(std::string("\n") + what + " ");
+    return at == std::string::npos ? kScaleCount - 1 : std::clamp(std::atoi(t.c_str() + at + 2 + std::strlen(what)), 1, kScaleCount) - 1;
 }
+static int kept_scale() { return std::min(card_class(), learnt_scale("max")); }
+// 4x only on a card that the game has measured as fast, or not yet: on the others (RTX 3060 and 4060 and their like) it leaves nothing for a spell or a change of camera, least of all with 60 FPS (a player's log, 27/12)
+static int card_scale() { return std::min({kept_scale(), learnt_scale("room"), full_at_4x() ? 2 : kScaleCount - 1}); }
 static bool on_deck() {
     const Card *c = used_card();
     return c && c->deck;
@@ -659,7 +943,7 @@ static int why_moved(const std::string &l) {
     std::string v;
     if (another_card(l)) return 4;
     if (ini_get_raw(l, "preset_auto_on", v) && scale_for(std::atoi(v.c_str())) != screen_scale()) return 3;
-    return card_scale() < card_class() ? 1 : slow_card() ? 2 : 0;
+    return kept_scale() < card_class() ? 1 : slow_card() ? 2 : 0;
 }
 static void follow_pc(bool older, const std::string &l) {
     if (on_deck()) return;
@@ -712,7 +996,8 @@ static void load_settings() {
     if (ini_get(k, "taa", v)) temporal = v == "on" || v == "1";
     if (ini_get(k, "smaa", v)) smaa = v == "on" || v == "1";
     g_set.aa = smaa ? (temporal ? 5 : 4) : (edges ? 1 : 0) | (temporal ? 2 : 0);
-    if (ini_get(k, "shape", v)) g_set.shape = v == "43" || v == "0" || v == "normal" ? 0 : 1;   // 4:3 or stretch (16:9 is not offered: stretch)
+    g_set.shape = d.shape;
+    if (ini_get(k, "shape", v)) g_set.shape = v == "43" || v == "0" || v == "normal" ? 0 : v == "169" || v == "1" || v == "wide" || v == "widescreen" ? 1 : v == "1610" ? 2 : 3;
     g_set.res = 0;
     if (ini_get(k, "scale", v) && v != "auto") {
         for (int i = 0; i < kScaleCount; ++i) if (v == std::to_string(kScales[i])) g_set.res = i + 1;
@@ -722,6 +1007,7 @@ static void load_settings() {
     if (ini_get(k, "fullscreen", v)) g_set.fullscreen = v == "on" || v == "1" || v == "yes";
     if (ini_get(k, "fps", v)) g_set.fps = v == "on" || v == "1" || v == "yes";
     if (ini_get(k, "vram", v)) g_set.vram = v == "on" || v == "1" || v == "yes";
+    if (ini_get(k, "vsync", v)) g_set.vsync = !(v == "off" || v == "0" || v == "no");
     if (ini_get(k, "detail", v)) g_set.detail = v == "on" || v == "1" || v == "yes";
     if (ini_get(k, "distanttextures", v)) g_set.distant = v == "smooth" || v == "on" || v == "1" ? 1 : 0;
     if (ini_get(k, "refreshnote", v)) g_set.refresh_note = !(v == "off" || v == "0" || v == "no");
@@ -730,9 +1016,15 @@ static void load_settings() {
     if (ini_get(k, "nintendolayout", v)) g_set.nintendo = !(v == "off" || v == "0" || v == "no");
     if (ini_get(k, "film_skip", v)) g_set.film_skip = v == "on" || v == "1" || v == "yes" || v == "true";
     if (ini_get(k, "albhed_subtitles", v)) g_set.albhed_text = v == "on" || v == "1" || v == "yes" || v == "true";
+    if (ini_get(k, "no_random_battles", v)) g_set.no_battles = v == "on" || v == "1" || v == "yes" || v == "true";
+    if (ini_get(k, "mods", v)) g_set.mods = v == "on" || v == "1" || v == "yes";
+    if (ini_get(k, "english_bonus", v)) g_set.bonus_en = v == "on" || v == "1" || v == "yes" || v == "true";
+    if (ini_get(k, "japanese_voices", v)) g_set.voices = v == "on" || v == "1" || v == "yes" || v == "true";
     if (!ini_get(k, "hdscenery", v)) g_set.hd = d.hd, g_set.hd_auto = d.hd_auto;
     else g_set.hd_auto = v == "auto", g_set.hd = g_set.hd_auto ? hd_by_card() : v == "on" || v == "1" || v == "yes";
     g_set.deck = ini_get(k, "preset", v) ? v == "deck" : on_deck();
+    // a Steam Deck from before 1.0.14 (no V-Sync line) had the console's picture stretched over its screen: its own shape fills the same screen with nothing stretched
+    if (g_set.deck && on_deck() && g_set.shape == 3 && !ini_get(k, "vsync", v)) g_set.shape = 2;
     g_set.cheats = 0;
     for (int i = 0; i < kCheatCount; ++i)
         if (ini_get(k, std::string("cheat_") + kCheats[i].name, v) && (v == "on" || v == "1" || v == "yes" || v == "true")) g_set.cheats |= 1 << i;
@@ -740,12 +1032,23 @@ static void load_settings() {
     if (ini_get(l, "refresh", v)) g_set.hz60 = v != "50";
     if (ini_get(k, "hd_world", v)) g_set.world_hd = v == "on" || v == "1" || v == "yes";
     if (ini_get(k, "film_hd", v)) g_set.film_hd = v == "on" || v == "1" || v == "yes";   // (keys.ini: the quick menu changes them too)
+    g_set.letters_auto = !ini_get(k, "hd_letters", v) || v == "auto";
+    if (!g_set.letters_auto) g_set.letters = v == "slim" ? 2 : v == "on" || v == "1" || v == "yes" ? 1 : 0;
     if (ini_get(k, "fps60", v)) g_set.fps60 = v == "on" || v == "1" || v == "yes";
     if (g_set.fps60) g_set.hz60 = false;   // (one or the other: the pictures in between go by the 50 Hz game)
     if (ini_get(l, "api", v)) g_set.api = v == "dx12" || v == "d3d12" || v == "direct3d12" ? 1 : 0;
     if (ini_get(l, "updatecheck", v)) g_set.update_check = !(v == "off" || v == "0" || v == "no");
     std::string raw;
     if (ini_get_raw(l, "textures", raw) && raw != "off") g_textures = from_utf8(raw);
+#ifdef FFX_PAL
+    if (g_voices_iso.empty() && ini_get_raw(l, "voices_iso", raw) && !raw.empty() && raw != "auto") g_voices_iso = from_utf8(raw);
+    if (ini_get(l, "text", v)) g_set.ja_text = v == "ja";
+    if (g_voices_new) {
+        g_voices_new = false, g_set.voices = 1;
+        write_text(keys_path(), ini_set(read_text(keys_path()), "japanese_voices", "japanese_voices = on"));
+        write_text(launcher_ini(), ini_set(read_text(launcher_ini()), "voices_given", "voices_given = " + to_utf8(g_voices_iso)));
+    }
+#endif
     follow_pc(older, l);
 }
 // the disc image chosen elsewhere, if it is still there and the right version
@@ -777,7 +1080,7 @@ static void save_skip() {
 }
 static void save_settings() {
     static const char *const kLook[] = {"crisp", "soft", "sharp"};
-    static const char *const kShape[] = {"4:3", "stretch"};
+    static const char *const kShape[] = {"4:3", "16:9", "16:10", "stretch"};
     static const char *const kText[] = {"soft", "sharp", "sharpest"};
     std::string k = read_text(keys_path());
     const bool smaa = g_set.aa >= 4, edges = !smaa && (g_set.aa & 1), temporal = g_set.aa == 5 || (!smaa && (g_set.aa & 2));
@@ -790,13 +1093,16 @@ static void save_settings() {
     k = ini_set(k, "fullscreen", std::string("fullscreen = ") + (g_set.fullscreen ? "on" : "off"));
     k = ini_set(k, "fps", std::string("fps = ") + (g_set.fps ? "on" : "off"));
     k = ini_set(k, "vram", std::string("vram = ") + (g_set.vram ? "on" : "off"));
+    k = ini_set(k, "vsync", std::string("vsync = ") + (g_set.vsync ? "on" : "off"));
     k = ini_set(k, "hdscenery", std::string("hd_scenery = ") + (g_set.hd_auto ? "auto" : g_set.hd ? "on" : "off"));
     k = ini_set(k, "preset", std::string("preset = ") + (g_set.deck ? "deck" : "none"));   // (only the Steam Deck one has a name of its own; the others are what the lines above say)
     k = ini_set(k, "hd_world", std::string("hd_world = ") + (g_set.world_hd ? "on" : "off"));
     k = ini_set(k, "film_hd", std::string("film_hd = ") + (g_set.film_hd ? "on" : "off"));
+    k = ini_set(k, "hd_letters", std::string("hd_letters = ") + (g_set.letters_auto ? "auto" : g_set.letters == 2 ? "slim" : g_set.letters ? "on" : "off"));
 #ifdef FFX_PAL
     k = ini_set(k, "fps60", std::string("fps60 = ") + (g_set.fps60 ? "on" : "off"));
 #endif
+    k = ini_set(k, "mods", std::string("mods = ") + (g_set.mods ? "on" : "off"));
     k = ini_set(k, "detail", std::string("detail = ") + (g_set.detail ? "on" : "off"));
     k = ini_set(k, "distanttextures", std::string("distant_textures = ") + (g_set.distant ? "smooth" : "normal"));
     k = ini_set(k, "refreshnote", std::string("refresh_note = ") + (g_set.refresh_note ? "on" : "off"));
@@ -806,6 +1112,11 @@ static void save_settings() {
     k = ini_set(k, "nintendolayout", std::string("nintendo_layout = ") + (g_set.nintendo ? "on" : "off"));
     k = ini_set(k, "film_skip", std::string("film_skip = ") + (g_set.film_skip ? "on" : "off"));
     k = ini_set(k, "albhed_subtitles", std::string("albhed_subtitles = ") + (g_set.albhed_text ? "on" : "off"));
+    k = ini_set(k, "no_random_battles", std::string("no_random_battles = ") + (g_set.no_battles ? "on" : "off"));
+#ifdef FFX_PAL
+    k = ini_set(k, "japanese_voices", std::string("japanese_voices = ") + (g_set.voices ? "on" : "off"));
+    k = ini_set(k, "english_bonus", std::string("english_bonus = ") + (g_set.bonus_en ? "on" : "off"));
+#endif
     k = ini_set(k, "gpu", "gpu = " + (g_set.gpu > 0 && g_set.gpu <= static_cast<int>(cards().size()) ? to_utf8(cards()[g_set.gpu - 1].name) : std::string("auto")));
     for (int i = 0; i < kCheatCount; ++i) {
         const std::string key = std::string("cheat_") + kCheats[i].name;
@@ -815,8 +1126,11 @@ static void save_settings() {
     std::string l = read_text(launcher_ini());
 #ifdef FFX_PAL
     l = ini_set(l, "refresh", std::string("refresh = ") + (g_set.hz60 ? "60" : "50"));
+    l = ini_set(l, "voices_iso", "voices_iso = " + (g_voices_iso.empty() ? std::string("auto") : to_utf8(g_voices_iso)));
+    l = ini_set(l, "text", std::string("text = ") + (g_set.ja_text ? "ja" : "en"));
 #endif
     l = ini_set(l, "api", std::string("api = ") + (g_set.api ? "dx12" : "vulkan"));
+    if (g_mods_read) l = ini_set(l, "mods_off", mods_off_line());
     l = ini_set(l, "textures", "textures = " + (g_textures.empty() ? std::string("off") : to_utf8(g_textures)));
     l = ini_set(l, "updatecheck", std::string("update_check = ") + (g_set.update_check ? "on" : "off"));
     l = ini_set(l, "preset_auto", std::string("preset_auto = ") + kPresetNames[g_set.res == 0 && current_preset() == pc_preset() ? pc_preset() : kPresetCustom]);   // (follow_pc)
@@ -841,12 +1155,12 @@ static int g_hover = -1, g_focus = 0;
 static bool g_confirm_compile = false;    // "Compile again" asks once
 static ULONG_PTR g_gdiplus = 0;
 
-struct Row { const wchar_t *label; std::vector<const wchar_t *> values; int *value; bool *toggle; bool folder = false; bool iso = false; bool controls = false; bool cheats = false; int tab = 1; bool preset = false; bool scenery = false; bool films = false; bool button() const { return scenery || films; } bool rate = false; };
-// The settings in six tabs: Game, Picture (how the game is drawn), HD (what is made larger, and the packs), Display (the window and what is shown on it), Controls, Advanced. Four until
+struct Row { const wchar_t *label; std::vector<const wchar_t *> values; int *value; bool *toggle; bool folder = false; bool iso = false; bool controls = false; bool cheats = false; int tab = 1; bool preset = false; bool scenery = false; bool films = false; int mod = 0; bool mods_folder = false; bool button() const { return scenery || films || copy || mods_folder; } bool rate = false; bool texts = false, voices_iso = false, copy = false; };
+// The settings in eight tabs: Game, Discs (the voices and the language of the texts, 27/12), Picture (how the game is drawn), HD (what is made larger, and the packs), Mods (27/12), Display (the window and what is shown on it), Controls, Advanced. Four until
 // 25/12; five until 26/12, when the Picture tab had twelve rows, thirteen on a slower card.
 static int g_tab = 0;
-static const int kTabCount = 6;
-static const int kTabOrder[kTabCount] = {0, 1, 5, 2, 3, 4};   // from left to right
+static const int kTabCount = 8;
+static const int kTabOrder[kTabCount] = {0, 6, 1, 5, 7, 2, 3, 4};   // from left to right
 static int tab_beside(int tab, int step) {
     int at = 0;
     while (at < kTabCount - 1 && kTabOrder[at] != tab) ++at;
@@ -859,6 +1173,8 @@ static const wchar_t *tab_name(int t) {
     case 2: return T(L"Display", L"Ecrã");
     case 3: return T(L"Controls", L"Controlos");
     case 5: return L"HD";
+    case 6: return T(L"Discs", L"Discos");
+    case 7: return T(L"Mods", L"Mods");
     default: return T(L"Advanced", L"Avan\u00e7ado");
     }
 }
@@ -866,6 +1182,10 @@ static std::wstring g_cheats_shown;    // what the Cheats row shows (the ones on
 static std::wstring g_auto_shown;      // the Resolution row's first choice: "Auto (3x)", the screen's resolution
 static std::wstring g_textures_shown;  // what the HD textures row shows (the pack folder's name)
 static std::wstring g_iso_shown;       // what the disc image row shows
+static std::wstring g_text_shown[7], g_voices_shown, g_copy_shown;   // the Discs tab: the languages of the texts, the disc of the voices, how far their copy is
+static int g_text_now = 0;             // the one in use: the five European discs, then International in Japanese and in English
+static void keep_text(std::wstring &to, std::wstring now) { if (to != now) to = std::move(now); }   // (rows() made before still point at it)
+#include "mods.inc"
 // ---- all the HD scenery at once (gpu.cpp make_all): the paintings are read from the disc, made larger and kept in cache\\hd_scenery; for graphics cards that do not make them as the room appears
 static std::wstring g_scenery_shown;   // what its row shows
 static std::wstring scenery_dir() { return g_data + L"\\cache\\hd_scenery"; }
@@ -924,6 +1244,10 @@ static bool slow_card() {   // measured, and not fast
     const Card *c = used_card();
     return c && !c->inside && !fast_card() && card_speed(to_utf8(c->name) + ", " + (g_set.api ? "Direct3D 12" : "Vulkan") + ", ") > 0;
 }
+static bool full_at_4x() {
+    const Card *c = used_card();
+    return slow_card() || (c && !c->inside && (c->name.find(L"AMD") != std::wstring::npos || c->name.find(L"Radeon") != std::wstring::npos) && card_speed(to_utf8(c->name) + ", " + (g_set.api ? "Direct3D 12" : "Vulkan") + ", ") >= 80);
+}
 static const std::string &launcher_lines() { static Kept<std::string> k; return k.get([] { return read_text(launcher_ini()); }); }
 static bool scenery_all_made() { std::string v; return ini_get(launcher_lines(), "scenery_all", v) && v.find(std::to_string(scenery_kind()) + "x") != std::string::npos && scenery_made().count > 0; }
 // ---- all the HD films at once (film_all.inc): the films are read from the disc, made and kept in cache\\hd_films, 30 seconds a file (an .mp4 and its list): then they play in HD on any card
@@ -965,6 +1289,7 @@ static std::wstring films_time() {
 static std::vector<Row> all_rows() {
     if (g_set.hd_auto) g_set.hd = hd_by_card();   // (another card can have been chosen)
     if (on_deck()) g_set.world_hd = g_set.film_hd = false;   // (not offered on a Deck: below)
+    if (g_set.letters_auto) g_set.letters = letters_by_hd();
     g_auto_shown = std::wstring(L"Auto (") + std::to_wstring(kScales[auto_scale()]) + L"x)";
     if (g_iso.empty()) g_iso_shown = T(L"Game folder (games\\ffx)", L"Pasta do jogo (games\\ffx)");
     else {
@@ -972,30 +1297,34 @@ static std::vector<Row> all_rows() {
         g_iso_shown = slash == std::wstring::npos ? g_iso : g_iso.substr(slash + 1);
     }
     static const wchar_t *const kVolumes[] = {L"0%", L"10%", L"20%", L"30%", L"40%", L"50%", L"60%", L"70%", L"80%", L"90%", L"100%"};
-    g_preset_shown = current_preset();
+    g_preset_shown = shown_preset();
     std::vector<Row> r = {
         {T(L"Disc image (.iso)", L"Imagem do disco (.iso)"), {g_iso_shown.c_str()}, nullptr, nullptr, true, true},
         {T(L"Volume", L"Volume"), std::vector<const wchar_t *>(kVolumes, kVolumes + 11), &g_set.volume, nullptr},
-        {T(L"Preset", L"Predefini\u00e7\u00e3o"), {T(L"Light (2x)", L"Leve (2x)"), T(L"Balanced (3x)", L"Equilibrado (3x)"), T(L"Quality (4x)", L"Qualidade (4x)"), L"Steam Deck",
+        {T(L"Preset", L"Predefini\u00e7\u00e3o"), {preset_text(0), preset_text(1), preset_text(2), L"Steam Deck",
                                                  T(L"Custom", L"Personalizado")}, &g_preset_shown, nullptr},
         {T(L"Picture look", L"Estilo da imagem"), {T(L"Sharp", L"Nítida"), T(L"Crisp", L"Pixel a pixel"), T(L"Soft", L"Suave")}, nullptr, nullptr},
         {T(L"Anti-aliasing", L"Anti-aliasing"), {T(L"Off", L"Desligado"), T(L"Edges (FXAA)", L"Contornos (FXAA)"), T(L"Temporal (TAA)", L"Temporal (TAA)"),
                             T(L"Edges + temporal", L"Contornos + temporal"), L"SMAA", T(L"SMAA + temporal", L"SMAA + temporal")},
          &g_set.aa, nullptr},
-        {T(L"Picture shape", L"Formato da imagem"), {L"4:3", T(L"Stretch to window", L"Esticar à janela")}, &g_set.shape, nullptr},
-        {T(L"Resolution", L"Resolução"), {g_auto_shown.c_str(), L"1x (480p)", L"2x (720p)", L"3x (1080p)", L"4x (1440p / 4K)"}, &g_set.res, nullptr},
+        {T(L"Picture shape", L"Formato da imagem"), {L"4:3", L"16:9", L"16:10", T(L"Stretch to window", L"Esticar à janela")}, &g_set.shape, nullptr},
+        {T(L"Resolution", L"Resolução"), {g_auto_shown.c_str(), L"1x (416p)", L"2x (832p)", L"3x (1248p)", L"4x (1664p)"}, &g_set.res, nullptr},
         {T(L"Text and menus", L"Texto e menus"), {T(L"Soft", L"Suave"), T(L"Sharp", L"Nítido"), T(L"Sharpest", L"Muito nítido")}, &g_set.text, nullptr},
         {T(L"HD scenery", L"Cenários em HD"), {}, nullptr, &g_set.hd},
         {T(L"HD 3D world", L"Mundo 3D em HD"), {}, nullptr, &g_set.world_hd},
         {T(L"HD films", L"Filmes em HD"), {}, nullptr, &g_set.film_hd},
+        {T(L"HD letters", L"Letras em HD"), {L"PS2", L"HD", T(L"HD, slim (1.0.13)", L"HD finas (1.0.13)")}, &g_set.letters, nullptr},
         {T(L"Texture detail", L"Detalhe das texturas"), {}, nullptr, &g_set.detail},
         {T(L"Distant textures", L"Texturas ao longe"), {T(L"Normal", L"Normais"), T(L"Smooth", L"Suaves")}, &g_set.distant, nullptr},
         {T(L"Full screen", L"Ecrã inteiro"), {}, nullptr, &g_set.fullscreen},
+        {L"V-Sync", {}, nullptr, &g_set.vsync},
         {T(L"Show FPS", L"Mostrar FPS"), {}, nullptr, &g_set.fps},
         {T(L"Show VRAM", L"Mostrar VRAM"), {}, nullptr, &g_set.vram},
     };
 #ifdef FFX_PAL
-    g_set.rate = g_set.fps60 ? 1 : g_set.hz60 ? 2 : 0;
+    g_set.rate = g_set.fps60 ? 1 : g_set.hz60 && !ntsc_disc() ? 2 : 0;
+    if (ntsc_disc()) r.push_back({T(L"Frame rate", L"Imagens por segundo"), {T(L"60 Hz (original)", L"60 Hz (original)"), T(L"60 FPS (smoother motion)", L"60 FPS (movimento mais fluido)")}, &g_set.rate, nullptr});
+    else
     r.push_back({T(L"Frame rate", L"Imagens por segundo"), {T(L"50 Hz (original PAL)", L"50 Hz (PAL original)"), T(L"60 FPS (smoother motion)", L"60 FPS (movimento mais fluido)"), T(L"60 Hz (game 20% faster)", L"60 Hz (jogo 20% mais rápido)")},
                  &g_set.rate, nullptr});   // one choice of three (the user's idea, 25/12): with two switches, 60 Hz was taken for 60 FPS
     r.back().rate = true;
@@ -1013,7 +1342,7 @@ static std::vector<Row> all_rows() {
     }
     r.push_back({T(L"Controls", L"Controlos"), {T(L"Keyboard  (edit \u203A)", L"Teclado  (editar \u203A)")}, nullptr, nullptr, true, false, true});
     r.push_back({T(L"Button icons", L"Ícones dos botões"), {T(L"Auto (what you play with)", L"Auto (o que estiveres a usar)"), L"PlayStation", L"Xbox", L"Nintendo", T(L"Keyboard", L"Teclado")}, &g_set.icons, nullptr});
-    r.push_back({T(L"Nintendo layout (A confirms)", L"Disposição Nintendo (A confirma)"), {}, nullptr, &g_set.nintendo});
+    if (!ntsc_disc()) r.push_back({T(L"Nintendo layout (A confirms)", L"Disposição Nintendo (A confirma)"), {}, nullptr, &g_set.nintendo});   // (the Japanese disc has it that way by itself)
     r.push_back({T(L"HD textures", L"Texturas HD"), {g_textures_shown.c_str()}, nullptr, nullptr, true});
     if (!scenery_not_needed()) {
         g_scenery_shown = scenery_all_made() ? T(L"All made", L"Todos feitos") : scenery_made().count > 0 ? T(L"Go on\u2026", L"Continuar\u2026") : T(L"Start\u2026", L"Começar\u2026");
@@ -1025,8 +1354,42 @@ static std::vector<Row> all_rows() {
         r.push_back({T(L"All the HD films at once", L"Preparar todos os filmes em HD"), {g_films_shown.c_str()}, nullptr, nullptr, true});
         r.back().films = true;
     }
+    if (g_tab == 7 && !g_mods_read) read_mods();
+    r.push_back({T(L"Mods", L"Mods"), {}, nullptr, &g_set.mods});
+    for (int i = g_mods_from; i < std::min(static_cast<int>(g_mods.size()), g_mods_from + kModRows); ++i) {
+        r.push_back({g_mods[static_cast<size_t>(i)].name.c_str(), {}, nullptr, &g_mods[static_cast<size_t>(i)].on});
+        r.back().mod = i + 1;
+    }
+    r.push_back({T(L"Mods folder", L"Pasta dos mods"), {T(L"Open", L"Abrir")}, nullptr, nullptr, true});
+    r.back().mods_folder = true;
     r.push_back({T(L"Skip films", L"Saltar filmes"), {}, nullptr, &g_set.film_skip});
     r.push_back({T(L"Al Bhed subtitles translated", L"Legendas Al Bhed traduzidas"), {}, nullptr, &g_set.albhed_text});
+    r.push_back({T(L"No random battles", L"Sem lutas aleatórias"), {}, nullptr, &g_set.no_battles});
+#ifdef FFX_PAL
+    {   // the Discs tab: the voices, the language of the texts (each one a disc), and the disc of the Japanese voices
+        r.push_back({T(L"Voices", L"Vozes"), {T(L"English", L"Inglês"), T(L"Japanese", L"Japonês")}, &g_set.voices, nullptr});
+        r.push_back({T(L"English Audio for Bonus Content", L"Áudio inglês nos conteúdos bónus"), {}, nullptr, &g_set.bonus_en});
+        const wchar_t *const names[] = {T(L"English", L"Inglês"), T(L"French", L"Francês"), T(L"German", L"Alemão"), T(L"Italian", L"Italiano"), T(L"Spanish", L"Espanhol"), T(L"Japanese (International)", L"Japonês (International)"), T(L"English (International)", L"Inglês (International)")};
+        std::vector<const wchar_t *> shown;
+        for (int k = 0; k < 7; ++k) {
+            keep_text(g_text_shown[k], names[k]);
+            shown.push_back(g_text_shown[k].c_str());
+        }
+        const int d = disc_now();
+        g_text_now = d < 0 ? 0 : d < kInternational ? d : g_set.ja_text ? 5 : 6;
+        r.push_back({T(L"Text language", L"Língua dos textos"), shown, &g_text_now, nullptr});
+        r.back().texts = true;
+        const std::wstring from = voices_source();
+        keep_text(g_voices_shown, voices_copied() ? std::wstring(T(L"On this PC (copied)", L"Neste PC (copiadas)")) : from.empty() ? std::wstring(T(L"None chosen", L"Nenhum escolhido")) : from.substr(folder_of(from).size()));
+        r.push_back({T(L"Disc of the Japanese voices", L"Disco das vozes japonesas"), {g_voices_shown.c_str()}, nullptr, nullptr, true});
+        r.back().voices_iso = true;
+        if (!from.empty()) {
+            keep_text(g_copy_shown, voices_copied() ? std::wstring(T(L"Copied", L"Copiadas")) : g_copying >= 0 ? std::to_wstring(g_copying / 10) + L"%" : std::wstring(T(L"Copy", L"Copiar")));
+            r.push_back({T(L"Copy the Japanese voices to this PC", L"Copiar as vozes japonesas para este PC"), {g_copy_shown.c_str()}, nullptr, nullptr, true});
+            r.back().copy = true;
+        }
+    }
+#endif
     // Cheats: a list of check boxes (any number on); achievements of a run with a cheat on count as casual
     g_cheats_shown.clear();
     for (int i = 0; i < kCheatCount; ++i)
@@ -1039,27 +1402,32 @@ static std::vector<Row> all_rows() {
         if (w.value == &g_preset_shown) w.preset = true;
     if (on_deck())   // what a Deck cannot keep up with is not offered there
         r.erase(std::remove_if(r.begin(), r.end(), [](const Row &w) { return w.toggle == &g_set.world_hd || w.toggle == &g_set.film_hd; }), r.end());
-    for (Row &w : r) {   // which tab: Game 0, Picture 1 (the rest), Display 2, Controls 3, Advanced 4, HD 5
-        if (w.iso || w.cheats || w.value == &g_set.volume || w.toggle == &g_set.albhed_text || w.toggle == &g_set.film_skip) w.tab = 0;
+    for (Row &w : r) {   // which tab: Game 0, Picture 1 (the rest), Display 2, Controls 3, Advanced 4, HD 5, Discs 6, Mods 7
+        if (w.toggle == &g_set.mods || w.mod || w.mods_folder) { w.tab = 7; continue; }
+#ifdef FFX_PAL
+        if (w.iso || w.texts || w.voices_iso || w.copy || w.value == &g_set.voices || w.toggle == &g_set.bonus_en) { w.tab = 6; continue; }
+#endif
+        if (w.iso || w.cheats || w.value == &g_set.volume || w.toggle == &g_set.albhed_text || w.toggle == &g_set.no_battles || w.toggle == &g_set.film_skip) w.tab = 0;
         else if (w.controls || w.value == &g_set.icons || w.toggle == &g_set.nintendo) w.tab = 3;
         else if (w.value == &g_set.api || w.value == &g_set.gpu) w.tab = 4;
-        else if (w.toggle == &g_set.fullscreen || w.value == &g_set.shape || w.toggle == &g_set.fps || w.toggle == &g_set.vram || w.rate) w.tab = 2;
-        else if (w.folder || w.scenery || w.films || w.toggle == &g_set.hd || w.toggle == &g_set.world_hd || w.toggle == &g_set.film_hd) w.tab = 5;
+        else if (w.toggle == &g_set.fullscreen || w.value == &g_set.shape || w.toggle == &g_set.vsync || w.toggle == &g_set.fps || w.toggle == &g_set.vram || w.rate) w.tab = 2;
+        else if (w.folder || w.scenery || w.films || w.toggle == &g_set.hd || w.toggle == &g_set.world_hd || w.toggle == &g_set.film_hd || w.value == &g_set.letters) w.tab = 5;
         else w.tab = 1;
     }
     // in the order of what changes the most
     const auto place = [](const Row &w) {
         const void *const order[] = {&g_preset_shown, &g_set.res, &g_set.hd, &g_set.world_hd, &g_set.film_hd, nullptr, &g_set.aa, nullptr, &g_set.text, &g_set.detail, &g_set.distant,   // Picture
-                                     &g_set.rate, &g_set.fullscreen, &g_set.shape, &g_set.fps, &g_set.vram};                                                          // Display
+                                     &g_set.rate, &g_set.fullscreen, &g_set.shape, &g_set.vsync, &g_set.fps, &g_set.vram};                                                          // Display
+        if (w.tab == 6) return w.value == &g_set.voices ? 0 : w.toggle == &g_set.bonus_en ? 1 : w.texts ? 2 : w.iso ? 3 : w.voices_iso ? 4 : 5;
         if (w.scenery) return 2;                                                    // all of it at once, right under HD scenery (the user's request, 25/12)
         if (w.films) return 4;                                                      // ... and the films right under HD films
-        if (w.tab == 5 && w.folder) return 5;                                       // the HD textures, under what is made here
+        if (w.tab == 5 && (w.folder || w.value == &g_set.letters)) return 5;       // the letters and the HD textures, under what is made here
         if (w.tab == 1 && !w.value && !w.toggle) return 6;                          // the picture look
         for (int k = 0; k < static_cast<int>(sizeof order / sizeof *order); ++k)
             if (order[k] && (order[k] == w.value || order[k] == w.toggle)) return k;
         return 99;
     };
-    std::stable_sort(r.begin(), r.end(), [&](const Row &a, const Row &b) { return a.tab != b.tab ? a.tab < b.tab : a.tab == 1 || a.tab == 2 || a.tab == 5 ? place(a) < place(b) : false; });
+    std::stable_sort(r.begin(), r.end(), [&](const Row &a, const Row &b) { return a.tab != b.tab ? a.tab < b.tab : a.tab == 1 || a.tab == 2 || a.tab == 5 || a.tab == 6 ? place(a) < place(b) : false; });
     return r;
 }
 static std::vector<Row> g_rows;   // while the window is drawn: all of them, made once
@@ -1096,6 +1464,7 @@ static bool row_changed(const Row &r) {
 static void reset_row(const Row &r) {
     const Settings d = default_settings();
     if (r.toggle == &g_set.hd) g_set.hd_auto = d.hd_auto;
+    if (r.value == &g_set.letters) g_set.letters_auto = true;
     if (!row_changed(r)) return;
     if (r.rate) g_set.fps60 = d.fps60, g_set.hz60 = false;
     const char *base = reinterpret_cast<const char *>(&g_set), *dbase = reinterpret_cast<const char *>(&d);
@@ -1228,7 +1597,7 @@ static std::wstring gb(long long mb) {   // "0.7 GB" ("0,7 GB" in Portuguese)
     wchar_t b[32];
     std::swprintf(b, 32, L"%.1f GB", static_cast<double>(mb) / 1024.0);
     std::wstring t = b;
-    if (g_lang != 0) std::replace(t.begin(), t.end(), L'.', L',');
+    if (g_lang != 0 && g_lang != 6) std::replace(t.begin(), t.end(), L'.', L',');   // (Japanese writes 0.7 as English does)
     return t;
 }
 static std::wstring short_card(std::wstring card) {   // the model is enough: "GTX 1660 SUPER"
@@ -1258,7 +1627,7 @@ static int weight_of(const Row &r, int choice) {
     if (r.toggle == &g_set.hd || r.toggle == &g_set.detail) return 1;
     return 0;
 }
-static bool has_weight(const Row &r) { return r.toggle ? weight_of(r, 1) > 0 : r.value == &g_set.res || r.preset || r.rate || r.value == &g_set.aa || r.value == &g_set.distant || (r.folder && !r.iso && !r.button()); }
+static bool has_weight(const Row &r) { return r.mod || r.toggle == &g_set.mods ? false : r.toggle ? weight_of(r, 1) > 0 : r.value == &g_set.res || r.preset || r.rate || r.value == &g_set.aa || r.value == &g_set.distant || (r.folder && !r.iso && !r.voices_iso && !r.button()); }
 static void info_for(const Row *r) {
     g_side = SideInfo{};
     const GpuProfile p = card_profile();
@@ -1295,12 +1664,28 @@ static void info_for(const Row *r) {
             fact(T(L"Balanced", L"Equilibrado"), T(L"3x · HD scenery", L"3x · cenários em HD"));
             fact(T(L"Quality", L"Qualidade"), T(L"4x · all HD · 60 FPS", L"4x · tudo HD · 60 FPS"));
             fact(L"Steam Deck", T(L"2x · HD scenery", L"2x · cenários em HD"));
+        } else if (r->value == &g_set.voices) {
+            say(L"The voices you hear, whatever the language of the texts.\n\nEnglish: on every disc.\n\nJapanese: from the first Japanese disc (2001, SLPS-25050). What has no voice there, such as the Fayth in the temples, has only subtitles.\n\nWhile you play: F1 > Game options.",
+                L"As vozes que ouves, seja qual for a língua dos textos.\n\nInglês: em todos os discos.\n\nJaponês: do primeiro disco japonês (2001, SLPS-25050). O que lá não tem voz, como os Fayth nos templos, fica só com legendas.\n\nEnquanto jogas: F1 > Opções do jogo.");
+        } else if (r->toggle == &g_set.bonus_en) {
+            say(L"For those who play with the Japanese voices. The scenes with the Dark Aeons came later, and only exist with English voices.\n\nOn: you hear them in English.\n\nOff: they are silent, with their subtitles.\n\nWhile you play: F1 > Game options.",
+                L"Para quem joga com as vozes japonesas. As cenas dos Dark Aeons vieram depois, e só existem com vozes inglesas.\n\nLigado: ouve-las em inglês.\n\nDesligado: ficam em silêncio, com as legendas.\n\nEnquanto jogas: F1 > Opções do jogo.");
+        } else if (r->texts) {
+            say(L"The language of the texts, menus and subtitles. Each one is a disc with its own number, found by itself in games\\ffx and beside the disc in use.\n\nInternational (SLPS-25088) has Japanese and English: a new game asks which, and Config, in the game's menu, changes it.\n\nThe first Play with another disc builds the game for it (a few minutes, about 540 MB). After that, changing discs takes a second.",
+                L"A língua dos textos, dos menus e das legendas. Cada uma é um disco com o seu número, que o launcher encontra sozinho em games\\ffx e ao lado do disco em uso.\n\nO International (SLPS-25088) tem japonês e inglês: um jogo novo pergunta qual, e Config, no menu do jogo, muda a língua.\n\nO primeiro Jogar com outro disco compila o jogo para ele (alguns minutos, cerca de 540 MB). Depois disso, trocar de disco demora um segundo.");
+        } else if (r->voices_iso) {
+            say(L"The image of the first Japanese Final Fantasy X (2001, SLPS-25050): only its voices are used. When it is beside your other discs, it is found by itself.",
+                L"A imagem do primeiro Final Fantasy X japonês (2001, SLPS-25050): só se usam as vozes dele. Quando está ao lado dos teus outros discos, o launcher encontra-a sozinho.");
+        } else if (r->copy) {
+            say(L"Copies the Japanese voices from their disc to this PC, once. From then on the game reads them from here, and that disc image can be put away.\n\nThe copy is for your own use: do not share it.",
+                L"Copia as vozes japonesas do disco delas para este PC, uma vez. Depois disso, o jogo usa a cópia e podes arrumar essa imagem de disco.\n\nA cópia é só para teu uso: não a partilhes.");
+            fact(T(L"Disk space", L"Espaço em disco"), L"~700 MB");
         } else if (r->iso) {
-            say(L"The game's disc: the image in games\\ffx, or one you choose anywhere. Any of the five European discs works (PAL, SCES-50490 to SCES-50494: English, French, German, Italian or Spanish).",
-                L"O disco do jogo: a imagem em games\\ffx, ou uma que escolhas noutro sítio. Funciona qualquer um dos cinco discos europeus (PAL, SCES-50490 a SCES-50494: inglês, francês, alemão, italiano ou espanhol).");
+            say(L"The game's disc: the image in games\\ffx, or one you choose anywhere. Any of the five European discs works (PAL, SCES-50490 to SCES-50494: English, French, German, Italian or Spanish). The Japanese International one too (SLPS-25088: Japanese or English).",
+                L"O disco do jogo: a imagem em games\\ffx, ou uma que escolhas noutro sítio. Funciona qualquer um dos cinco discos europeus (PAL, SCES-50490 a SCES-50494: inglês, francês, alemão, italiano ou espanhol). O japonês International também (SLPS-25088: japonês ou inglês).");
         } else if (r->cheats) {
-            say(L"Double AP, AP for the whole party and double gil. With any of them on, the achievements count as casual.",
-                L"AP a dobrar, AP para toda a equipa e gil a dobrar. Com algum ligado, as conquistas contam como casuais.");
+            say(L"Double AP, AP for the whole party, double gil, and three for the hardest side quests:\n\n- Lightning (Thunder Plains): the character dodges each bolt by himself, and the game counts them as always.\n- Butterflies (Macalania): the clock stands still.\n- Chocobo training (Calm Lands): birds and balls go through you.\n\nWith any of them on, the achievements count as casual.",
+                L"AP a dobrar, AP para toda a equipa, gil a dobrar, e três para os minijogos mais difíceis:\n\n- Raios (Thunder Plains): a personagem desvia-se de cada raio sozinha, e o jogo conta-os como sempre.\n- Borboletas (Macalania): o relógio fica parado.\n- Treino do chocobo (Calm Lands): os pássaros e as bolas passam por ti sem te acertar.\n\nCom algum ligado, as conquistas contam como casuais.");
         } else if (r->controls) {
             say(L"The keyboard keys for each button of the controller. A controller works as it is.",
                 L"As teclas do teclado para cada botão do comando. Um comando funciona tal como está.");
@@ -1314,6 +1699,19 @@ static void info_for(const Row *r) {
                 L"L\u00ea do teu disco todos os filmes do jogo, limpa e aumenta quatro vezes cada imagem, e guarda-os neste PC. Depois passam em HD desde a primeira imagem, em qualquer resolu\u00e7\u00e3o, e a placa gr\u00e1fica quase n\u00e3o tem trabalho. Para qualquer placa gr\u00e1fica dedicada.");
             fact(T(L"Disk space", L"Espaço em disco"), L"~7 GB");
             if (films_made().count) fact(T(L"Made so far", L"Já feitos"), gb(static_cast<long long>(films_made().mb)));
+        } else if (r->toggle == &g_set.mods) {
+            say(L"Pictures made by players in the place of the game's own: textures, menus, letters. Only what is drawn changes: the game, your saves and the achievements stay the same. Off, you see the game exactly as it came.\n\nTexture packs made for PCSX2 work here as they are. Mods made for the HD Remaster do not.",
+                L"Imagens feitas por jogadores no lugar das do jogo: texturas, menus, letras. Só muda o que se vê: o jogo, os teus saves e as conquistas ficam iguais. Desligado, vês o jogo tal como veio.\n\nOs packs de texturas feitos para o PCSX2 funcionam aqui tal como estão. Os mods feitos para o HD Remaster não.");
+        } else if (r->mod) {
+            const Mod &m = g_mods[static_cast<size_t>(r->mod - 1)];
+            g_side.text = m.about;
+            if (!m.pictures) g_side.text += (m.about.empty() ? L"" : L"\n\n") + std::wstring(T(L"This folder has no picture with a name this game knows. Mods made for the HD Remaster do not work here.", L"Esta pasta não tem nenhuma imagem com um nome que este jogo conheça. Os mods feitos para o HD Remaster não funcionam aqui."));
+            else if (g_mods.size() > 1) g_side.text += (m.about.empty() ? L"" : L"\n\n") + std::wstring(T(L"When two mods change the same picture, the one higher in the list is used. The order is that of the names of the folders.", L"Quando dois mods mudam a mesma imagem, usa-se a do que está mais acima na lista. A ordem é a dos nomes das pastas."));
+            if (!m.by.empty()) fact(T(L"Author", L"Autor"), m.by);
+            if (m.pictures) fact(T(L"Pictures", L"Imagens"), std::to_wstring(m.pictures) + (m.pictures >= kMostPictures ? L"+" : L""));
+        } else if (r->mods_folder) {
+            say(L"Opens the folder of the mods. Put each one in a folder of its own there and it shows up in this list. To take one out, delete its folder.\n\nREADME.txt, in that folder, explains how to make a mod.",
+                L"Abre a pasta dos mods. Põe lá cada um numa pasta só dele e aparece nesta lista. Para tirar um, apaga a pasta dele.\n\nO README.txt, nessa pasta, explica como se faz um mod.");
         } else if (r->folder) {
             say(L"A folder with an HD texture pack (the one with textures_index.tsv): the game's textures are replaced by sharper ones.",
                 L"Uma pasta com um pack de texturas HD (a que tem o textures_index.tsv): as texturas do jogo são trocadas por outras mais nítidas.");
@@ -1331,8 +1729,8 @@ static void info_for(const Row *r) {
                 L"Alisa os degraus ao longo dos contornos. O SMAA é o mais limpo e o FXAA um pouco mais leve; os temporais alisam também o movimento, mas desfocam a imagem.");
             fact(gpu, std::wstring(cost_word(1)) + T(L" (SMAA ~5%)", L" (SMAA ~5%)"));
         } else if (r->value == &g_set.shape) {
-            say(L"4:3 keeps the original shape, with bars at the sides. Stretch fills the window.",
-                L"4:3 mantém o formato original, com barras dos lados. Esticar enche a janela.");
+            say(L"16:9 and 16:10 show more of the scenery at the sides, with nothing stretched: pick your screen's own (16:10 is the Steam Deck's, and many laptops'). 4:3 keeps the original shape, with bars at the sides. Stretch fills the window.",
+                L"16:9 e 16:10 mostram mais cenário dos lados, sem nada esticado: escolhe a do teu ecrã (16:10 é a da Steam Deck e a de muitos portáteis). 4:3 mantém o formato original, com barras dos lados. Esticar enche a janela.");
             fact(gpu, cost_word(0));
         } else if (r->value == &g_set.text) {
             say(L"How the 2D art (text, menus, the battle HUD) is drawn bigger. Sharpest is the clearest.",
@@ -1356,8 +1754,8 @@ static void info_for(const Row *r) {
                 L"O jogo ocupa o ecrã inteiro; desligado, abre numa janela. F11 muda durante o jogo.");
             fact(gpu, cost_word(0));
         } else if (r->toggle == &g_set.hd) {
-            say(L"The painted backgrounds and crowds made sharper on this PC, from your own game, and the game's letters, numbers and subtitles drawn again. A fast graphics card makes them as the room appears; on others each one is made the first time you see it (a few seconds) and kept. From 2x up; where an HD texture pack has a picture, the pack's is used.",
-                L"Os fundos pintados e o público mais nítidos, feitos neste PC a partir do teu jogo, e as letras, os números e as legendas do jogo desenhados de novo. Uma placa gráfica rápida faz os cenários no momento em que a sala aparece; nas outras, cada um é feito na primeira vez que o vês (uns segundos) e fica guardado. A partir de 2x; onde um pack HD tem imagem, fica a do pack.");
+            say(L"The painted backgrounds and crowds made sharper on this PC, from your own game. A fast graphics card makes them as the room appears; on others each one is made the first time you see it (a few seconds) and kept. From 2x up; where an HD texture pack has a picture, the pack's is used.",
+                L"Os fundos pintados e o público mais nítidos, feitos neste PC a partir do teu jogo. Uma placa gráfica rápida faz os cenários no momento em que a sala aparece; nas outras, cada um é feito na primeira vez que o vês (uns segundos) e fica guardado. A partir de 2x; onde um pack HD tem imagem, fica a do pack.");
             fact(gpu, T(L"Little, as rooms open", L"Pouco, ao abrir salas"));
             if (sc >= 2) adds(memory(true, g_set.world_hd, g_set.film_hd, g_set.fps60), memory(false, g_set.world_hd, g_set.film_hd, g_set.fps60));
         } else if (r->toggle == &g_set.world_hd) {
@@ -1370,6 +1768,10 @@ static void info_for(const Row *r) {
                 L"Os filmes do disco s\u00e3o pequenos (640 x 416), com ru\u00eddo da compress\u00e3o e riscas onde algo se mexe. Com isto ligado, a placa gr\u00e1fica limpa e aumenta cada imagem enquanto o filme passa: quatro vezes numa muito r\u00e1pida (RTX 4090), duas noutras dedicadas. Feitos de uma vez (Preparar todos os filmes em HD), quatro em qualquer uma delas. Numa gr\u00e1fica integrada ficam como est\u00e3o.");
             fact(gpu, films_all_made() ? cost_word(1) : T(L"A lot, only in films", L"Muito, só nos filmes"));
             adds(memory(g_set.hd, g_set.world_hd, true, g_set.fps60), memory(g_set.hd, g_set.world_hd, false, g_set.fps60));
+        } else if (r->value == &g_set.letters) {
+            say(L"PS2: the game's own. HD: drawn again, sharp at 2x and up. HD, slim: narrower, as in version 1.0.13. Until you choose, HD comes with any of the HD options.",
+                L"PS2: as do jogo. HD: desenhadas de novo, nítidas a partir de 2x. HD finas: mais estreitas, como na versão 1.0.13. Enquanto não escolheres, vêm em HD com qualquer opção HD.");
+            fact(gpu, cost_word(0));
         } else if (r->toggle == &g_set.detail) {
             say(L"The last step brings out the detail inside the textures (walls, clothes, the ground), without halos around the edges.",
                 L"O último passo realça o detalhe dentro das texturas (paredes, roupa, o chão), sem halos à volta dos contornos.");
@@ -1378,6 +1780,10 @@ static void info_for(const Row *r) {
             say(L"Smooth: a texture seen small, like a floor running into the distance, is read at four places and averaged, so its pattern does not shimmer. Normal reads it once, like the console.",
                 L"Suaves: uma textura vista pequena, como um chão que se perde ao longe, é lida em quatro sítios e a média tira-lhe o tremido. Normais: lida uma vez, como na consola.");
             fact(gpu, cost_word(g_set.distant ? 1 : 0));
+        } else if (r->toggle == &g_set.vsync) {
+            say(L"Only whole pictures go to the screen, at its own pace.\n\nOff: a little less delay, but the picture may look cut when it moves (tearing).",
+                L"Só vão imagens inteiras para o ecrã, ao ritmo dele.\n\nDesligado: um pouco menos de atraso, mas a imagem pode parecer cortada quando mexe (tearing).");
+            fact(gpu, cost_word(0));
         } else if (r->toggle == &g_set.fps) {
             say(L"A box in the corner with the pictures a second and the time of each one.",
                 L"Uma caixa no canto com as imagens por segundo e o tempo de cada uma.");
@@ -1387,6 +1793,12 @@ static void info_for(const Row *r) {
                 L"Uma linha no canto com a memória de vídeo em uso: a do jogo e a da placa gráfica. Por baixo da caixa dos FPS quando esta está ligada.");
             fact(gpu, cost_word(0));
 #ifdef FFX_PAL
+        } else if (r->rate && ntsc_disc()) {
+            say(L"60 Hz: the original, 30 pictures a second.\n\n60 FPS: new pictures between the game's.\n+ Smoother motion\n+ Same speed, sound and dialogues\n− About 2x the work for the graphics card\n− Almost complete: small glitches may still appear",
+                L"60 Hz: o original, 30 imagens por segundo.\n\n60 FPS: imagens novas entre as do jogo.\n+ Movimento mais fluido\n+ Mesma velocidade, som e diálogos\n− Cerca do dobro do trabalho para a placa\n− Quase completo: ainda podem aparecer pequenas falhas");
+            fact(gpu, cost_word(weight_of(*r, g_set.rate)));
+            fact(cpu, cost_word(g_set.rate == 1 ? 2 : 0));
+            if (g_set.rate == 1 && kVram60[sc] >= 100) fact(mem, L"+" + gb(kVram60[sc]));
         } else if (r->rate) {
             say(L"50 Hz: the original.\n\n60 FPS: new pictures between the game's.\n+ Smoother motion\n+ Same speed, sound and dialogues\n\u2212 About 2x the work for the graphics card\n\u2212 Almost complete: small glitches may still appear\n\n60 Hz: the whole game 20% faster, like the American version.\n+ Even motion on a 60 Hz screen\n+ Light on the graphics card\n\u2212 Dialogues can get out of sync",   // what is good and bad about each (the user's request, 25/12)
                 L"50 Hz: o original.\n\n60 FPS: imagens novas entre as do jogo.\n+ Movimento mais fluido\n+ Mesma velocidade, som e diálogos\n\u2212 Cerca do dobro do trabalho para a placa\n\u2212 Quase completo: ainda podem aparecer pequenas falhas\n\n60 Hz: o jogo inteiro 20% mais rápido, como a versão americana.\n+ Movimento certo num ecrã de 60 Hz\n+ Leve para a placa gráfica\n\u2212 Os diálogos podem ficar dessincronizados");
@@ -1397,6 +1809,9 @@ static void info_for(const Row *r) {
         } else if (r->toggle == &g_set.film_skip) {
             say(L"While a film plays, press Triangle (Y, or its key) twice to skip it. Nothing shows on the film until the first press. Off: films always play to the end. Tutorials can be skipped either way.",
                 L"Enquanto um filme corre, carrega duas vezes no Triângulo (Y, ou a tecla dele) para o saltar. Nada aparece no filme até à primeira vez. Desligado: os filmes passam sempre até ao fim. Os tutoriais podem ser saltados à mesma.");
+        } else if (r->toggle == &g_set.no_battles) {
+            say(L"Walk around without being stopped, as with an armour that has No Encounters. The battles of the story stay, and the achievements are not affected.\n\nWhile you play, press R3 (the right stick) to turn it on or off.",
+                L"Andas sem seres interrompido, como com uma armadura com No Encounters. As lutas da história ficam e as conquistas não são afetadas.\n\nDurante o jogo, carrega no R3 (o analógico direito) para ligar ou desligar.");
         } else if (r->toggle == &g_set.albhed_text) {
             say(L"The Al Bhed lines are shown translated, in pink, as if you had all 26 Primers. Your save keeps only the ones you found.",
                 L"As falas em Al Bhed aparecem traduzidas, a cor-de-rosa, como se tivesses os 26 Primers. O teu save guarda só os que encontraste.");
@@ -1435,7 +1850,7 @@ static const int kSideW = 300;
 static const int kTabsH = 48;   // the tab bar above the settings
 static const int kBodyH = 408;   // the settings of a tab, and the box beside them: the window keeps its height whatever a tab holds
 static const wchar_t *preset_label(int p) {
-    return p == 0 ? T(L"Light (2x)", L"Leve (2x)") : p == 1 ? T(L"Balanced (3x)", L"Equilibrado (3x)") : p == 2 ? T(L"Quality (4x)", L"Qualidade (4x)") : L"Steam Deck";
+    return preset_text(p);
 }
 static int row_height() { return std::min(44, kBodyH / std::max(1, static_cast<int>(most_rows()))); }
 static int window_height() { return 106 + kTabsH + kBodyH + 16 + 112; }
@@ -1491,11 +1906,36 @@ static void line_round(gp::Graphics &g, float x, float y, float w, float h, floa
     gp::Pen pen(c, width);
     g.DrawPath(&pen, &p);
 }
+// Japanese (27/12) in letters of its own, a part of M PLUS 1p with the characters the texts use (assets\fonts): Segoe UI has none, and what Windows puts in their
+// place depends on the PC (Proton has nothing to put). Everything is in them while the launcher is in Japanese, and the language's own name in the list always.
+static const wchar_t kJapanese[] = L"Recomp Sans JP";
+static std::wstring fonts_folder() { return g_dir + L"\\assets\\fonts"; }
+static const wchar_t *face_of(const wchar_t *s, const wchar_t *family = L"Segoe UI") {
+    if (*s == 0x2713 || !std::wcscmp(family, L"Segoe UI Light")) return family;   // (the tick; the game's name)
+    if (g_lang == 6) return kJapanese;
+    for (const wchar_t *c = s; *c; ++c) if (*c >= 0x3000) return kJapanese;
+    return family;
+}
+static const gp::FontFamily &japanese_family() {
+    static gp::PrivateFontCollection *const files = new gp::PrivateFontCollection;
+    static gp::FontFamily *const family = [] {
+        const bool here = files->AddFontFile((fonts_folder() + L"\\ja-regular.ttf").c_str()) == gp::Ok && files->AddFontFile((fonts_folder() + L"\\ja-bold.ttf").c_str()) == gp::Ok;
+        gp::FontFamily *f = here ? new gp::FontFamily(kJapanese, files) : nullptr;
+        if (f && f->IsAvailable()) return f;
+        delete f;
+        return new gp::FontFamily(L"Yu Gothic UI");   // (the files are not here: Windows' own)
+    }();
+    return *family;
+}
 static const gp::Font &font_of(const wchar_t *family, float size, int style) {   // (a dozen or two; made once, looked up by name each time before)
     struct Kept { std::wstring family; float size; int style; const gp::Font *font; };
     static std::vector<Kept> kept;
     for (const Kept &k : kept)
         if (k.size == size && k.style == style && k.family == family) return *k.font;
+    if (!std::wcscmp(family, kJapanese)) {
+        kept.push_back({family, size, style, new gp::Font(&japanese_family(), size, style, gp::UnitPixel)});
+        return *kept.back().font;
+    }
     const gp::FontFamily ff(family);
     kept.push_back({family, size, style, new gp::Font(&ff, size, style, gp::UnitPixel)});
     return *kept.back().font;
@@ -1503,7 +1943,7 @@ static const gp::Font &font_of(const wchar_t *family, float size, int style) {  
 static void text(gp::Graphics &g, const wchar_t *s, float x, float y, float w, float h, float size, const gp::Color &c, int style = gp::FontStyleRegular,
                  gp::StringAlignment align = gp::StringAlignmentNear, const wchar_t *family = L"Segoe UI") {
     if (skip(x, y, w, h, size)) return;
-    const gp::Font &font = font_of(family, size, style);
+    const gp::Font &font = font_of(face_of(s, family), size, style);
     gp::SolidBrush b(c);
     gp::StringFormat fmt;
     fmt.SetAlignment(align);
@@ -1512,9 +1952,14 @@ static void text(gp::Graphics &g, const wchar_t *s, float x, float y, float w, f
     fmt.SetTrimming(gp::StringTrimmingEllipsisCharacter);
     g.DrawString(s, -1, &font, gp::RectF(x, y, w, h), &fmt, &b);
 }
+static float text_width(gp::Graphics &g, const wchar_t *s, float size, int style) {
+    gp::RectF out;
+    g.MeasureString(s, -1, &font_of(face_of(s), size, style), gp::PointF(0, 0), &out);
+    return out.Width;
+}
 // text over several lines in a column w wide: returns the height it took
 static float wrap_text(gp::Graphics &g, const wchar_t *s, float x, float y, float w, float size, const gp::Color &c, int style = gp::FontStyleRegular) {
-    const gp::Font &font = font_of(L"Segoe UI", size, style);
+    const gp::Font &font = font_of(face_of(s), size, style);
     gp::SolidBrush b(c);
     gp::StringFormat fmt;
     fmt.SetTrimming(gp::StringTrimmingWord);
@@ -1529,7 +1974,7 @@ static const gp::Color kBgTop = rgba(14, 18, 30), kBgBottom = rgba(6, 8, 13), kP
                        kAccentSoft = rgba(242, 193, 78, 34), kValue = rgba(250, 216, 140), kDark = rgba(20, 16, 8), kDanger = rgba(255, 110, 110),
                        kGood = rgba(120, 214, 150);
 
-// the flags (the language list, top right): the United Kingdom for English, Portugal for Portuguese, France, Spain, Germany
+// the flags (the language list, top right): the United Kingdom for English, Portugal for Portuguese, France, Spain, Germany, Italy, Japan
 static void flag_uk(gp::Graphics &g, float x, float y, float w, float h) {
     gp::SolidBrush blue(rgba(1, 33, 105));
     g.FillRectangle(&blue, x, y, w, h);
@@ -1579,7 +2024,11 @@ static void draw_flag(gp::Graphics &g, int lang, float x, float y, float w, floa
     else if (lang == 3) flag_stripes(g, x, y, w, h, false, rgba(170, 21, 27), rgba(241, 191, 0), rgba(170, 21, 27), 0.25f, 0.5f);
     else if (lang == 4) flag_stripes(g, x, y, w, h, false, rgba(0, 0, 0), rgba(221, 0, 0), rgba(255, 206, 0));
     else if (lang == 5) flag_stripes(g, x, y, w, h, true, rgba(0, 146, 70), rgba(255, 255, 255), rgba(206, 43, 55));
-    else flag_uk(g, x, y, w, h);
+    else if (lang == 6) {
+        gp::SolidBrush white(rgba(255, 255, 255)), red(rgba(188, 0, 45));
+        g.FillRectangle(&white, x, y, w, h);
+        g.FillEllipse(&red, x + w / 2 - h * 0.3f, y + h * 0.2f, h * 0.6f, h * 0.6f);
+    } else flag_uk(g, x, y, w, h);
     if (!chosen) {
         gp::SolidBrush dim(rgba(6, 8, 13, hover ? 70 : 150));
         g.FillRectangle(&dim, x, y, w, h);
@@ -1771,7 +2220,12 @@ static void write_keys(const std::vector<std::vector<std::string>> &keys, const 
     make_dirs(saves_dir());
     write_text(keys_path(), k);
 }
-static std::wstring label_of(int i) { return T(kActions[i].en, kActions[i].pt); }
+// (with the Japanese disc the circle confirms and the cross cancels: the game gives each line's keys to the other button, so Enter still confirms; host/window.cpp confirm_action)
+static std::wstring label_of(int i) {
+    if (ntsc_disc() && !std::strcmp(kActions[i].name, "cross")) return T(L"○ / B  Confirm, talk", L"○ / B  Confirmar, falar");
+    if (ntsc_disc() && !std::strcmp(kActions[i].name, "circle")) return T(L"✕ / A  Cancel, hold to walk", L"✕ / A  Cancelar, manter p/ andar");
+    return T(kActions[i].en, kActions[i].pt);
+}
 static std::wstring keys_shown(const std::vector<std::string> &keys) {
     std::string s;
     for (const std::string &t : keys) s += (s.empty() ? "" : ", ") + key_shown(t);
@@ -1864,7 +2318,10 @@ static bool lists(const Row &r) { return !r.toggle && !r.controls && !r.button()
 static std::vector<std::wstring> choices(const Row &r, int &current) {
     std::vector<std::wstring> c;
     current = -1;
-    if (r.iso) {
+    if (r.voices_iso) {
+        c.push_back(T(L"Choose a file\u2026", L"Escolher ficheiro\u2026"));
+        c.push_back(voices_copied() ? T(L"Delete the copy on this PC", L"Apagar a cópia deste PC") : T(L"None", L"Nenhum"));
+    } else if (r.iso) {
         c.push_back(T(L"Choose a file\u2026", L"Escolher ficheiro\u2026"));
         if (!g_disc.empty()) c.push_back(T(L"The one in the game folder (games\\ffx)", L"A da pasta do jogo (games\\ffx)"));
         if (g_iso.empty() && !g_disc.empty()) current = 1;
@@ -1977,6 +2434,40 @@ static void update_at_start() {   // the answer of the last look; a new look onc
 
 #include "compare.inc"   // the comparison pictures of the Picture tab, under what the option does
 
+#ifdef FFX_PAL
+static void text_fit(gp::Graphics &g, const wchar_t *s, float x, float y, float w, float h, float size, const gp::Color &c, int style = gp::FontStyleRegular) {   // a little smaller when it is too long
+    while (size > static_cast<float>(S(10)) && text_width(g, s, size, style) > w) size -= 0.5f;
+    text(g, s, x, y, w + static_cast<float>(S(6)), h, size, c, style);
+}
+// Under the rows of Discs: at the left the discs that give the texts, one for each language, with their numbers; at the right the voices, and what the choice in use needs (the user's request, 27/12: which
+// number each one is, said plainly). What is in use is lit; a tick beside each disc that is here.
+static void discs_table(gp::Graphics &g, float px, float y, float pw, float end) {
+    if (end - y < static_cast<float>(S(150))) return;
+    fill_round(g, px, y, pw, end - y, static_cast<float>(S(14)), kPanel);
+    line_round(g, px, y, pw, end - y, static_cast<float>(S(14)), kLine);
+    const int d = disc_now();
+    const bool ja = g_set.voices != 0;
+    const float s8 = static_cast<float>(S(8)), h = static_cast<float>(S(20)), size = static_cast<float>(S(13)), small = static_cast<float>(S(12)), top = y + static_cast<float>(S(10)), first = top + static_cast<float>(S(25));
+    const float lx = px + static_cast<float>(S(26)), lw = pw / 2 - static_cast<float>(S(44)), rx = px + pw / 2 + static_cast<float>(S(14)), rw = pw / 2 - static_cast<float>(S(34));
+    const auto line = [&](float x, float w, float at, const wchar_t *what, const wchar_t *number, bool lit, bool here) {
+        if (lit) fill_round(g, x - s8, at, w + 2 * s8, h, static_cast<float>(S(6)), kAccentSoft);
+        text_fit(g, what, x, at, w - static_cast<float>(S(number ? 96 : 0)), h, size, lit ? kValue : kText);
+        if (number) text(g, number, x, at, w - static_cast<float>(S(20)), h, size, lit ? kValue : kDim, gp::FontStyleRegular, gp::StringAlignmentFar);
+        if (here) text(g, L"\u2713", x, at, w, h, size, kAccent, gp::FontStyleBold, gp::StringAlignmentFar);
+    };
+    text(g, T(L"Texts: one of these discs", L"Textos: um destes discos"), lx, top, lw, h, static_cast<float>(S(14)), kTitle, gp::FontStyleBold);
+    const wchar_t *const names[] = {T(L"English", L"Inglês"), T(L"French", L"Francês"), T(L"German", L"Alemão"), T(L"Italian", L"Italiano"), T(L"Spanish", L"Espanhol"), T(L"Japanese (International)", L"Japonês (International)")};
+    for (int k = 0; k <= kInternational; ++k) line(lx, lw, first + h * static_cast<float>(k), names[k], kSerials[k], k == d, k == d || have_kind(k));
+    text(g, T(L"Voices", L"Vozes"), rx, top, rw, h, static_cast<float>(S(14)), kTitle, gp::FontStyleBold);
+    line(rx, rw, first, T(L"English", L"Inglês"), nullptr, !ja, false);
+    text_fit(g, T(L"On every one of those discs", L"Já vêm em todos esses discos"), rx + static_cast<float>(S(84)), first, rw - static_cast<float>(S(84)), h, small, kDim);
+    line(rx, rw, first + h, T(L"Japanese", L"Japonês"), kSerials[kFirstJapanese], ja, !voices_source().empty());
+    float at = first + 2 * h + static_cast<float>(S(3));
+    at += wrap_text(g, (std::wstring(T(L"Add the first Japanese disc, from 2001", L"Junta o primeiro disco japonês, de 2001")) + (g_lang == 6 ? L"。" : L". ") + T(L"It is needed only once: copy its voices to this PC, and it can be put away.", L"Só é preciso uma vez: copias as vozes para este PC e depois podes guardar o disco.")).c_str(), rx, at, rw, small, kDim);
+    if (d >= 0)   // ("Your choice needs: SCES-50490 + SLPS-25050")
+        text_fit(g, (std::wstring(T(L"Your choice needs: ", L"A tua escolha precisa de: ")) + kSerials[d] + (ja ? std::wstring(L" + ") + kSerials[kFirstJapanese] : std::wstring())).c_str(), rx, first + 5 * h, rw, h, size, kAccent, gp::FontStyleBold);
+}
+#endif
 static void paint(HDC dc, const std::vector<RECT> &parts = {}) {   // parts: what has to be drawn again (none: all of it)
     RECT rc;
     GetClientRect(g_win, &rc);
@@ -2035,8 +2526,7 @@ static void paint(HDC dc, const std::vector<RECT> &parts = {}) {   // parts: wha
             }
             float tw = 0;
             if (!t.empty()) {
-                gp::FontFamily ff(L"Segoe UI");
-                gp::Font font(&ff, fs, style, gp::UnitPixel);
+                const gp::Font &font = font_of(face_of(t.c_str()), fs, style);
                 gp::RectF out;
                 g.MeasureString(t.c_str(), -1, &font, gp::PointF(0, 0), &out);
                 tw = out.Width;
@@ -2044,8 +2534,7 @@ static void paint(HDC dc, const std::vector<RECT> &parts = {}) {   // parts: wha
                 if (id) g_hits.push_back({{static_cast<LONG>(ux), static_cast<LONG>(vy), static_cast<LONG>(ux + tw), static_cast<LONG>(vy + vh)}, id});
             }
             const std::wstring b = T(L"Check for updates", L"Procurar atualiza\u00e7\u00f5es");
-            gp::FontFamily ff(L"Segoe UI");
-            gp::Font font(&ff, fs, gp::FontStyleRegular, gp::UnitPixel);
+            const gp::Font &font = font_of(face_of(b.c_str()), fs, gp::FontStyleRegular);
             gp::RectF out;
             g.MeasureString(b.c_str(), -1, &font, gp::PointF(0, 0), &out);
             const float bh = static_cast<float>(S(24)), bw = out.Width + static_cast<float>(S(18));
@@ -2079,10 +2568,13 @@ static void paint(HDC dc, const std::vector<RECT> &parts = {}) {   // parts: wha
             const float pw_all = pw, side_gap = static_cast<float>(S(16)), side_w = static_cast<float>(S(kSideW));
             const float pw = pw_all - side_gap - side_w;
             {   // the tabs
-                const float gap = static_cast<float>(S(8)), th = static_cast<float>(S(36)), tw = (pw - gap * (kTabCount - 1)) / kTabCount;
+                const float gap = static_cast<float>(S(8)), th = static_cast<float>(S(36));
+                float need[kTabCount], all = 0, next = px;   // each as wide as its name asks, with the same room around it (seven names do not fit in seven equal parts: French)
+                for (int at = 0; at < kTabCount; ++at) all += need[at] = text_width(g, tab_name(kTabOrder[at]), static_cast<float>(S(15)), gp::FontStyleBold);
                 for (int at = 0; at < kTabCount; ++at) {
                     const int t = kTabOrder[at];
-                    const float tx = px + (tw + gap) * static_cast<float>(at);
+                    const float tx = next, tw = std::floor(need[at] + (pw - gap * (kTabCount - 1) - all) / kTabCount);
+                    next += tw + gap;
                     const bool on = t == g_tab, hot = g_hover == 1200 + t;
                     fill_round(g, tx, py, tw, th, static_cast<float>(S(10)), on ? kAccent : hot ? rgba(255, 255, 255, 26) : rgba(255, 255, 255, 12));
                     if (!on) line_round(g, tx, py, tw, th, static_cast<float>(S(10)), hot ? rgba(242, 193, 78, 150) : kLine);
@@ -2113,9 +2605,24 @@ static void paint(HDC dc, const std::vector<RECT> &parts = {}) {   // parts: wha
                 if (r[i].films)
                     under = !g_set.film_hd ? T(L"Only used with HD films on", L"S\u00f3 servem com os Filmes em HD ligados")
                             : films_all_made() ? nullptr : T(L"Made once, they play in HD with almost no work for the card", L"Feitos uma vez, passam em HD quase sem trabalho para a placa");
+#ifdef FFX_PAL
+                if (r[i].value == &g_set.voices && g_set.voices && voices_source().empty()) under = T(L"Its disc is missing: choose it below", L"Falta o disco: escolhe-o em baixo");
+                if (r[i].toggle == &g_set.bonus_en) under = g_set.voices ? T(L"The Dark Aeons only speak English; off, there are only subtitles", L"Os Dark Aeons só falam inglês; desligado, ficam só as legendas") : T(L"Only with the Japanese voices on", L"Só com as vozes japonesas ligadas");
+                if (r[i].copy && !voices_copied()) under = T(L"About 700 MB. After that, their disc is not needed any more", L"Cerca de 700 MB. Depois disso, o disco delas já não é preciso");
+                if (r[i].iso && disc_now() >= 0) under = kDiscNames[disc_now()];
+                if (r[i].voices_iso) under = kDiscNames[kFirstJapanese];
+#endif
+                if (r[i].toggle == &g_set.mods) under = mods_under();
+                if (r[i].toggle == &g_set.no_battles) under = T(L"R3 (right stick) turns it on and off while you play", L"O R3 (analógico direito) liga e desliga durante o jogo");   // (the user's request, 27/12)
+                if (r[i].mod) under = mod_under(g_mods[static_cast<size_t>(r[i].mod - 1)]);
                 if (r[i].rate && g_set.rate == 2) under = T(L"Dialogues can get out of sync", L"Os diálogos podem ficar dessincronizados");   // (the user's request, 25/12)
-                text(g, r[i].label, px + static_cast<float>(S(26)), under ? y - static_cast<float>(S(8)) : y, static_cast<float>(S(r[i].button() ? 420 : 260)), rowh, static_cast<float>(S(16)), lit ? kTitle : kText);
-                if (under) text(g, under, px + static_cast<float>(S(26)), y + static_cast<float>(S(rowh < static_cast<float>(S(37)) ? 9 : 11)), static_cast<float>(S(r[i].button() || r[i].toggle ? 440 : 260)), rowh, static_cast<float>(S(12)), r[i].rate ? kDanger : kDim);
+#ifdef FFX_PAL
+                const bool waits = (r[i].mod && !g_set.mods) || (r[i].toggle == &g_set.bonus_en && !g_set.voices);   // (it does nothing until another option is on)
+#else
+                const bool waits = r[i].mod && !g_set.mods;
+#endif
+                text(g, r[i].label, px + static_cast<float>(S(26)), under ? y - static_cast<float>(S(8)) : y, static_cast<float>(S(r[i].button() || r[i].mod || r[i].toggle == &g_set.bonus_en ? 440 : 260)), rowh, static_cast<float>(S(16)), waits ? kDim : lit ? kTitle : kText);
+                if (under) text(g, under, px + static_cast<float>(S(26)), y + static_cast<float>(S(rowh < static_cast<float>(S(37)) ? 9 : 11)), static_cast<float>(S(r[i].button() || r[i].toggle ? 440 : r[i].iso || r[i].voices_iso ? 325 : 260)), rowh, static_cast<float>(S(12)), r[i].rate ? kDanger : kDim);
                 const float right = px + pw - static_cast<float>(S(24));
                 if (has_weight(r[i])) {
                     const int now = r[i].value ? *r[i].value : r[i].folder ? 0 : 1;
@@ -2126,13 +2633,13 @@ static void paint(HDC dc, const std::vector<RECT> &parts = {}) {   // parts: wha
                     const bool on = *r[i].toggle;
                     const float tw = static_cast<float>(S(46)), th = static_cast<float>(S(24));
                     const float tx = right - tw, ty = y + (rowh - th) / 2;
-                    fill_round(g, tx, ty, tw, th, th / 2, on ? kAccent : rgba(78, 84, 100));
-                    gp::SolidBrush knob(rgba(250, 250, 252));
+                    fill_round(g, tx, ty, tw, th, th / 2, on ? waits ? rgba(242, 193, 78, 90) : kAccent : waits ? rgba(78, 84, 100, 110) : rgba(78, 84, 100));   // (a mod that is on while Mods is off waits)
+                    gp::SolidBrush knob(waits && !r[i].mod ? kDim : rgba(250, 250, 252));
                     const float d = th - static_cast<float>(S(6));
                     g.FillEllipse(&knob, on ? tx + tw - d - static_cast<float>(S(3)) : tx + static_cast<float>(S(3)), ty + static_cast<float>(S(3)), d, d);
                     g_hits.push_back({{static_cast<LONG>(px), static_cast<LONG>(y), static_cast<LONG>(px + pw), static_cast<LONG>(y + rowh)}, id + 2});
                 } else if (r[i].button()) {   // something to do, not a setting: a button that asks first; only a word when there is nothing left to do (the user's report, 25/12)
-                    if (r[i].films ? films_all_made() : scenery_all_made())
+                    if (r[i].mods_folder ? false : r[i].copy ? voices_copied() : r[i].films ? films_all_made() : scenery_all_made())
                         text(g, r[i].values[0], right - static_cast<float>(S(290)), y, static_cast<float>(S(290)), rowh, static_cast<float>(S(14)), kDim, gp::FontStyleRegular, gp::StringAlignmentFar);
                     else {
                         const float bw = static_cast<float>(S(120)), bh = static_cast<float>(S(30)), bx = right - bw, by = y + (rowh - bh) / 2;
@@ -2151,11 +2658,18 @@ static void paint(HDC dc, const std::vector<RECT> &parts = {}) {   // parts: wha
                     line_round(g, fx, fy, fw, fh, static_cast<float>(S(8)), open || lit ? rgba(242, 193, 78, 150) : kLine);
                     text(g, r[i].values[static_cast<size_t>(value)], fx + static_cast<float>(S(12)), y, fw - static_cast<float>(S(44)), rowh, static_cast<float>(S(15)),
                          lit || open ? kValue : kText, gp::FontStyleRegular, gp::StringAlignmentNear);
+#ifdef FFX_PAL
+                    if (r[i].texts || (r[i].value == &g_set.voices && g_set.voices))   // the number of the disc it comes from
+                        text(g, kSerials[r[i].texts ? std::min(value, kInternational) : kFirstJapanese], fx, y, fw - static_cast<float>(S(34)), rowh, static_cast<float>(S(12)), kDim, gp::FontStyleRegular, gp::StringAlignmentFar);
+#endif
                     draw_chevron(g, fx + fw - static_cast<float>(S(18)), y + rowh / 2, static_cast<float>(S(10)), lit || open ? kAccent : kDim, !r[i].controls);
                     if (r[i].value == &g_set.icons && value > 0) pad_glyphs(g, fx + fw - static_cast<float>(S(34)), y + rowh / 2, static_cast<float>(S(20)), value - 1);
                     g_hits.push_back({{static_cast<LONG>(px), static_cast<LONG>(y), static_cast<LONG>(px + pw), static_cast<LONG>(y + rowh)}, id + 2});
                 }
             }
+#ifdef FFX_PAL
+            if (g_tab == 6) discs_table(g, px, py + ph + static_cast<float>(S(10)), pw, py + static_cast<float>(S(static_cast<float>(kBodyH))) + static_cast<float>(S(16)));
+#endif
             {   // the sidebar: the VRAM box, then the setting in focus (under the mouse, or the keyboard's)
                 const int lit = g_hover >= 100 && g_hover < 900 ? (g_hover - 100) / 4 : g_focus;
                 const Row *const shown = lit >= 0 && lit < static_cast<int>(r.size()) ? &r[static_cast<size_t>(lit)] : nullptr;
@@ -2181,10 +2695,10 @@ static void paint(HDC dc, const std::vector<RECT> &parts = {}) {   // parts: wha
                 {   // the second half: what the bars beside the options say, under a title of its own. VRAM is space and the bars are effort: under one title they read as the same thing (the user, 25/12)
                     const float ly = sy + static_cast<float>(S(76));
                     fill_round(g, sx + pad, ly - static_cast<float>(S(4)), cw, std::max(1.0f, static_cast<float>(S(1))), 0.5f, kLine);
-                    gp::FontFamily ff(L"Segoe UI");
-                    gp::Font bold(&ff, static_cast<float>(S(15)), gp::FontStyleBold, gp::UnitPixel), font(&ff, static_cast<float>(S(12)), gp::FontStyleRegular, gp::UnitPixel);
                     gp::RectF out;
                     const wchar_t *title = T(L"Effort", L"Esforço");
+                    const gp::Font &bold = font_of(face_of(title), static_cast<float>(S(15)), gp::FontStyleBold);
+                    const gp::Font &font = font_of(face_of(title), static_cast<float>(S(12)), gp::FontStyleRegular);
                     g.MeasureString(title, -1, &bold, gp::PointF(0, 0), &out);
                     const float head = out.Width;
                     text(g, title, sx + pad, ly, head + static_cast<float>(S(4)), static_cast<float>(S(24)), static_cast<float>(S(15)), kTitle, gp::FontStyleBold);
@@ -2227,8 +2741,7 @@ static void paint(HDC dc, const std::vector<RECT> &parts = {}) {   // parts: wha
                 }
                 float advice = 0;   // the height of the advice (the resolution for this card), at the bottom of the box
                 if (!g_side.advice.empty()) {
-                    gp::FontFamily ff(L"Segoe UI");
-                    gp::Font font(&ff, static_cast<float>(S(13)), gp::FontStyleRegular, gp::UnitPixel);
+                    const gp::Font &font = font_of(face_of(g_side.advice.c_str()), static_cast<float>(S(13)), gp::FontStyleRegular);
                     gp::StringFormat fmt;
                     gp::RectF out;
                     g.MeasureString(g_side.advice.c_str(), -1, &font, gp::RectF(0, 0, cw, 10000.0f), &fmt, &out);
@@ -2256,7 +2769,7 @@ static void paint(HDC dc, const std::vector<RECT> &parts = {}) {   // parts: wha
                 int current = -1;
                 const std::vector<std::wstring> c = choices(r[static_cast<size_t>(g_open)], current);
                 const float right = px + pw - static_cast<float>(S(24));
-                const float fw = static_cast<float>(S(r[static_cast<size_t>(g_open)].cheats ? 370 : 290)), fh = rowf, pad = static_cast<float>(S(6));
+                const float fw = static_cast<float>(S(r[static_cast<size_t>(g_open)].cheats ? 370 : r[static_cast<size_t>(g_open)].texts ? 340 : 290)), fh = rowf, pad = static_cast<float>(S(6));
                 const float rowy = py + static_cast<float>(S(8)) + rowh * static_cast<float>(g_open), lines = static_cast<float>(c.size());
                 const float below = rowy + (rowh + fh) / 2 + static_cast<float>(S(4)), above = rowy + (rowh - fh) / 2 - static_cast<float>(S(4));   // the field's two edges
                 const float first = static_cast<float>(S(8)), last = static_cast<float>(H) - static_cast<float>(S(94));   // from the window's top to its buttons
@@ -2288,10 +2801,17 @@ static void paint(HDC dc, const std::vector<RECT> &parts = {}) {   // parts: wha
                     const float room = fw - static_cast<float>(S(bars ? 34 + 36 : 44));
                     float size = static_cast<float>(S(15));
                     for (gp::RectF out; bars && size > static_cast<float>(S(12)); size -= 0.5f) {   // (a long name goes a little smaller, clear of the bars)
-                        g.MeasureString(c[k].c_str(), -1, &font_of(L"Segoe UI", size, bold), gp::PointF(0, 0), &out);
+                        g.MeasureString(c[k].c_str(), -1, &font_of(face_of(c[k].c_str()), size, bold), gp::PointF(0, 0), &out);
                         if (out.Width <= room) break;
                     }
                     text(g, c[k].c_str(), lx + static_cast<float>(S(34)), iy, room + static_cast<float>(S(bars ? 4 : 0)), ih, size, chosen ? kValue : hot ? kTitle : kText, bold, gp::StringAlignmentNear);
+#ifdef FFX_PAL
+                    if (open.texts) {   // the number of its disc, and whether it is here (choosing one that is not asks for its image)
+                        const int kind = std::min(static_cast<int>(k), kInternational);
+                        const bool here = kind == disc_now() || have_kind(kind);
+                        text(g, ((here ? std::wstring() : std::wstring(T(L"missing: ", L"falta: "))) + kSerials[kind]).c_str(), lx, iy, fw - static_cast<float>(S(14)), ih, static_cast<float>(S(12)), here ? kDim : kDanger, gp::FontStyleRegular, gp::StringAlignmentFar);
+                    }
+#endif
                     if (r[static_cast<size_t>(g_open)].value == &g_set.icons && k > 0) pad_glyphs(g, lx + fw - static_cast<float>(S(12)), iy + ih / 2, static_cast<float>(S(20)), static_cast<int>(k) - 1);
                     if (bars)
                         weight_bars(g, lx + fw - static_cast<float>(S(32)), iy + ih / 2, weight_of(open, static_cast<int>(k)), true);
@@ -2327,7 +2847,9 @@ static void paint(HDC dc, const std::vector<RECT> &parts = {}) {   // parts: wha
             g_hits.push_back({{static_cast<LONG>(playx), static_cast<LONG>(by), static_cast<LONG>(playx + playw), static_cast<LONG>(by + bh)}, 900});
             g_hits.push_back({{static_cast<LONG>(compx), static_cast<LONG>(by), static_cast<LONG>(compx + compw), static_cast<LONG>(by + bh)}, 901});
             g_hits.push_back({{static_cast<LONG>(px), static_cast<LONG>(by), static_cast<LONG>(px + S(150)), static_cast<LONG>(by + (changed ? bh / 2 : bh))}, 902});
-            text(g, compiled ? T(L"The game is built for this PC.", L"O jogo já está compilado para este PC.")
+            const int with = compiled ? mods_on() : 0;
+            if (with) text(g, (T(L"Playing with mods: ", L"A jogar com mods: ") + std::to_wstring(with)).c_str(), px, by + bh + static_cast<float>(S(6)), pw_all, static_cast<float>(S(22)), static_cast<float>(S(12)), kAccent, gp::FontStyleBold, gp::StringAlignmentFar);
+            else text(g, compiled ? T(L"The game is built for this PC.", L"O jogo já está compilado para este PC.")
                  : (g_skip_compile && program_built()) ? T(L"Effects skipped: they are compiled as they first appear (short pauses).",
                                       L"Efeitos saltados: são compilados quando aparecem pela 1.ª vez (pausas curtas).")
                         : T(L"The first Play builds the game for this PC from your disc (several minutes, only once).",
@@ -2432,8 +2954,7 @@ static void paint(HDC dc, const std::vector<RECT> &parts = {}) {   // parts: wha
             const bool shown3[3] = {!none, (!g_ask_all || (!none && some)) && g_moved.why != 6, !moved};
             float bodyh = 0;
             {
-                gp::FontFamily ff(L"Segoe UI");
-                gp::Font font(&ff, static_cast<float>(S(14)), gp::FontStyleRegular, gp::UnitPixel);
+                const gp::Font &font = font_of(face_of(body), static_cast<float>(S(14)), gp::FontStyleRegular);
                 gp::StringFormat fmt;
                 fmt.SetTrimming(gp::StringTrimmingWord);
                 gp::RectF out;
@@ -2557,6 +3078,69 @@ static void save_shot(const std::wstring &path) {
 
 // a folder picker for the HD texture pack: the folder must hold the pack's textures_index.tsv
 // A disc image anywhere (any drive or folder): only the version this program was made from is taken.
+#ifdef FFX_PAL
+static std::wstring pick_disc(HWND owner, int kind) {   // the image of one disc in particular (kDiscNames); empty: none was chosen
+    IFileOpenDialog *dialog = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) return {};
+    DWORD options = 0;
+    dialog->GetOptions(&options);
+    dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST);
+    const COMDLG_FILTERSPEC types[2] = {{T(L"Disc images (*.iso)", L"Imagens de disco (*.iso)"), L"*.iso"}, {T(L"All files", L"Todos os ficheiros"), L"*.*"}};
+    dialog->SetFileTypes(2, types);
+    dialog->SetTitle((std::wstring(T(L"Choose the image of ", L"Escolhe a imagem de ")) + kDiscNames[kind]).c_str());
+    std::wstring file;
+    if (SUCCEEDED(dialog->Show(owner))) {
+        IShellItem *item = nullptr;
+        if (SUCCEEDED(dialog->GetResult(&item))) {
+            PWSTR path = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) file = path, CoTaskMemFree(path);
+            item->Release();
+        }
+    }
+    dialog->Release();
+    if (!file.empty() && kind_of(file) != kind) {
+        MessageBoxW(owner, (std::wstring(T(L"This image is another disc. The one needed is:\n\n", L"Esta imagem é de outro disco. O que é preciso é:\n\n")) + kDiscNames[kind]).c_str(), L"FFX Recomp", MB_ICONWARNING);
+        file.clear();
+    }
+    return file;
+}
+static void bring_disc() {   // the disc in use was built before: its program comes back at once (build_game.inc bring_program)
+    const Disc *disc = the_disc();
+    std::vector<unsigned char> elf;
+    if (!disc || program_built() || !read_disc_file(disc_arg(), disc->program, elf)) return;
+    compare::stop();   // (it runs the program that goes aside)
+    bring_program(build_stamp(crc32_of(elf.data(), elf.size())), elf, g_dir + L"\\sdk\\game" + disc->sdk);
+}
+static void choose_text(int k) {   // the language of the texts: its disc, found or asked for
+    const int kind = std::min(k, kInternational);
+    if (disc_now() != kind) {
+        const HaveDisc *h = have_kind(kind);
+        const std::wstring path = h ? h->path : pick_disc(g_win, kind);
+        if (path.empty()) return;
+        g_iso = !g_disc.empty() && path == g_dir + L"\\games\\ffx\\" + g_disc ? std::wstring() : path;
+        save_iso();
+        have_discs(true);
+        bring_disc();
+    }
+    if (kind == kInternational) g_set.ja_text = k == 5;
+}
+static void choose_voices(int k) {   // their disc: 0 choose it, 1 none (or away with the copy)
+    if (k == 0) {
+        const std::wstring path = pick_disc(g_win, kFirstJapanese);
+        if (!path.empty()) g_voices_iso = path;
+    } else if (voices_copied()) DeleteFileW(voices_copy().c_str());
+    else g_voices_iso.clear();
+    have_discs(true);
+}
+static void voices_changed() {   // Japanese chosen: its disc is asked for when it was not found
+    if (g_set.voices && voices_source().empty()) choose_voices(0);
+}
+#else
+static void bring_disc() {}
+static void choose_text(int) {}
+static void choose_voices(int) {}
+static void voices_changed() {}
+#endif
 static bool choose_iso(HWND owner) {
     IFileOpenDialog *dialog = nullptr;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) return false;
@@ -2577,7 +3161,13 @@ static bool choose_iso(HWND owner) {
                 if (right_disc(file)) {
                     g_iso = file;
                     save_iso();
+                    bring_disc();
                     chosen = true;
+#ifdef FFX_PAL
+                } else if (kind_of(file) == kFirstJapanese) {   // (it has the first edition of the game: only its voices are used)
+                    g_voices_iso = file;
+                    MessageBoxW(owner, T(L"The first Japanese disc (SLPS-25050) only gives its voices: it was kept for them. The game itself comes from a European disc or from International.", L"O primeiro disco japonês (SLPS-25050) só dá as vozes: ficou guardado para elas. O jogo em si vem de um disco europeu ou do International."), L"FFX Recomp", MB_ICONINFORMATION);
+#endif
                 } else
                     MessageBoxW(owner, (T(L"This is not the disc of ", L"Este não é o disco de ") + std::wstring(kWrongDisc) +
                                         T(L".\n\nThis program was made from that version: other versions do not work with it.",
@@ -2654,6 +3244,28 @@ static void step(int row, int dir) {
         open_list(row);
         return;
     }
+    if (r[row].mods_folder) {
+        open_mods_folder();
+        return;
+    }
+    if (r[row].copy) {
+        start_copying();
+        InvalidateRect(g_win, nullptr, FALSE);
+        return;
+    }
+    if (r[row].texts) {   // (only among the discs there are: the list offers the others)
+#ifdef FFX_PAL
+        for (int i = 1, n = static_cast<int>(r[row].values.size()); i < n; ++i) {
+            const int k = (*r[row].value + dir * i + n * n) % n, kind = std::min(k, kInternational);
+            if (kind != disc_now() && !have_kind(kind)) continue;
+            choose_text(k);
+            break;
+        }
+#endif
+        save_settings();
+        InvalidateRect(g_win, nullptr, FALSE);
+        return;
+    }
     if (r[row].scenery) {   // all the HD scenery: ask first
         scenery_made(true);
         g_ask_all = 1, g_card_ask = true, g_card_pick = 0, g_open = -1, g_lang_open = false, g_hover = -1;
@@ -2671,26 +3283,34 @@ static void step(int row, int dir) {
             if (!g_disc.empty()) {
                 g_iso.clear();
                 save_iso();
+                bring_disc();
             }
         } else choose_iso(g_win);
+    } else if (r[row].voices_iso) {
+        if (dir > 0) choose_voices(0);
     } else if (r[row].folder) {
         if (dir < 0) g_textures.clear();
         else choose_textures();
     } else if (r[row].preset) {
         const int p = g_preset_shown;
         apply_preset(p == kPresetCustom ? (dir > 0 ? 0 : kPresetDeck) : (p + dir + kPresetCustom) % kPresetCustom);
+#ifdef FFX_PAL
+    } else if (r[row].toggle == &g_set.bonus_en && !g_set.voices) {   // (dimmed: only with the Japanese voices)
+#endif
     } else if (r[row].toggle) {
         *r[row].toggle = !*r[row].toggle;
         if (r[row].toggle == &g_set.hd) g_set.hd_auto = false;
         if (r[row].toggle == &g_set.hd && !g_set.hd) g_set.world_hd = false;   // the 3D world goes through the network of the scenery: the two go together
         if (r[row].toggle == &g_set.world_hd && g_set.world_hd && !g_set.hd && !processor_graphics()) g_set.hd = true, g_set.hd_auto = false;
     } else if (r[row].rate) {
-        set_rate((g_set.rate + dir + 3) % 3);
+        const int n = static_cast<int>(r[row].values.size());   // (two with the 60 Hz disc)
+        set_rate((g_set.rate + dir + n) % n);
     }
     else {
         const int n = static_cast<int>(r[row].values.size());
         if (r[row].value) *r[row].value = (*r[row].value + dir + n) % n;
         else set_look_index((look_index() + dir + n) % n);
+        if (r[row].value == &g_set.letters) g_set.letters_auto = false;
     }
     save_settings();
     InvalidateRect(g_win, nullptr, FALSE);
@@ -2731,7 +3351,7 @@ static bool start_prepare() {
     wchar_t self[MAX_PATH * 4];
     const DWORD n = GetModuleFileNameW(nullptr, self, static_cast<DWORD>(sizeof self / sizeof self[0]));
     const std::wstring exe(self, n);
-    std::wstring line = L"\"" + exe + L"\" --prepare \"--game=" + disc_arg() + L"\" --data \"" + g_data + L"\"" + (g_skip_compile ? L" --program-only" : L"");
+    std::wstring line = L"\"" + exe + L"\" --prepare --this-disc \"--game=" + disc_arg() + L"\" --data \"" + g_data + L"\"" + (g_skip_compile ? L" --program-only" : L"");
     STARTUPINFOW si{};
     si.cb = sizeof si;
     si.dwFlags = STARTF_USESTDHANDLES;
@@ -2756,7 +3376,7 @@ static bool start_prepare() {
 }
 
 // The game, started with the settings: from the window (play) or for Recomp Launcher (--play). Returns its exit code (or -1: not started).
-static long run_game(bool wait_and_report) {
+static long run_game(bool wait_and_report, bool only_environment = false) {   // (only_environment: what the game is told, for the test of pc_test.inc)
     compare::stop();   // (the program that makes the comparison pictures must be gone before the game starts)
     save_settings();
     const std::wstring exe = game_program();
@@ -2765,16 +3385,31 @@ static long run_game(bool wait_and_report) {
     std::wstring command = L"\"" + exe + L"\" --disc \"" + disc_arg() + L"\" --window --game-dir \"" + cache_dir() + L"\" --memcard \"" + saves_dir() + L"\\ffx.ps2\"";
 #ifdef FFX_PAL
     // always said: a save state keeps the refresh it was made at, and without --pal one made at 60 Hz brought 60 Hz back to a 50 Hz game
-    command += g_set.hz60 ? L" --ntsc" : L" --pal";
+    command += g_set.hz60 || ntsc_disc() ? L" --ntsc" : L" --pal";
+    SetEnvironmentVariableW(L"PS2_DISC_HZ", ntsc_disc() ? L"60" : nullptr);   // (the game's own refresh: 60 FPS goes with it)
+    SetEnvironmentVariableW(L"PS2_CONFIRM", ntsc_disc() ? L"circle" : nullptr);   // (as in Japan: the circle confirms, the cross cancels)
+    SetEnvironmentVariableW(L"PS2_HOST_FLAG3", ntsc_disc() && !g_set.ja_text ? L"1" : nullptr);   // (a new game's first questions in English, the one about the language too: this disc asks them in Japanese)
+    {   // the voices of the first Japanese disc: always said to the game when they are there, the quick menu switches them
+        const std::wstring rules = rules_file(L"voices", L"voices.txt"), from = exists(rules) ? voices_source() : std::wstring();
+        SetEnvironmentVariableW(L"PS2_VOICES_FILE", from.empty() ? nullptr : rules.c_str());
+        SetEnvironmentVariableW(L"PS2_VOICES_DISC", from.empty() ? nullptr : from.c_str());
+        SetEnvironmentVariableW(L"PS2_VOICES", g_set.voices && !from.empty() ? L"1" : nullptr);
+        SetEnvironmentVariableW(L"PS2_VOICES_BONUS", g_set.bonus_en ? L"1" : nullptr);
+    }
+    const std::wstring fixes = rules_file(L"fixes", L"fixes.txt");   // mistakes in the data of an edition that a later one corrected (only the Japanese disc has them)
+    SetEnvironmentVariableW(L"PS2_FIXES_FILE", GetFileAttributesW(fixes.c_str()) != INVALID_FILE_ATTRIBUTES ? fixes.c_str() : nullptr);
 #endif
     SetEnvironmentVariableW(L"PS2_GPU_BACKEND", g_set.api ? L"dx12" : L"vulkan");
     SetEnvironmentVariableW(L"PS2_SCALE_CARD", used_card() ? std::to_wstring(kScales[card_class()]).c_str() : nullptr);   // the highest resolution for this card: Auto and the presets go by it in the quick menu too
     SetEnvironmentVariableW(L"PS2_WORLD_CARD", no_world() ? L"0" : nullptr);   // measured, and not fast enough for the HD 3D world: the quick menu's presets go without it too
     SetEnvironmentVariableW(L"PS2_LANG", from_utf8(lang_code(g_lang)).c_str());   // the game's quick menu (F1) and key card in the launcher's language
     // the game's own texts (its Game options) in French, Spanish and German (keymap.cpp tr)
+    SetEnvironmentVariableW(L"PS2_FONT_JA", exists(fonts_folder() + L"\\ja-regular.ttf") ? fonts_folder().c_str() : nullptr);   // (the quick menu's letters in Japanese)
     const std::wstring lang_file = g_dir + L"\\assets\\cheats\\options_lang.tsv";
     SetEnvironmentVariableW(L"PS2_LANG_FILE", GetFileAttributesW(lang_file.c_str()) != INVALID_FILE_ATTRIBUTES ? lang_file.c_str() : nullptr);
     SetEnvironmentVariableW(L"PS2_TEX_OVERRIDE_DIR", g_textures.empty() ? nullptr : g_textures.c_str());
+    const std::wstring mods = mods_list();
+    SetEnvironmentVariableW(L"PS2_MODS", mods.empty() ? nullptr : mods.c_str());
     {   // HD scenery: its network comes with the game, the pictures made with it stay in the player's cache folder
         const std::wstring net = g_dir + L"\\assets\\effects\\hd-scenery.net";
         SetEnvironmentVariableW(L"PS2_HD_SCENERY_NET", GetFileAttributesW(net.c_str()) != INVALID_FILE_ATTRIBUTES ? net.c_str() : nullptr);
@@ -2782,16 +3417,18 @@ static long run_game(bool wait_and_report) {
         // the films made beforehand, when there are any
         SetEnvironmentVariableW(L"PS2_HD_FILMS_DIR", films_here() && films_made(true).count > 0 ? films_dir().c_str() : nullptr);
     }
-    // the game's letters and numbers drawn again (gpu.cpp load_letters): used with any of the HD options on, at 2x and up
-    const std::wstring letters = g_dir + L"\\assets\\letters\\letters.txt";
+    // the game's letters and numbers drawn again (gpu.cpp load_letters): used at 2x and up, as keys.ini "hd_letters" says (auto: with any of the HD options)
+    const std::wstring letters = rules_file(L"letters", L"letters.txt");
     SetEnvironmentVariableW(L"PS2_HD_LETTERS_FILE", GetFileAttributesW(letters.c_str()) != INVALID_FILE_ATTRIBUTES ? letters.c_str() : nullptr);
     SetEnvironmentVariableW(L"PS2_VU_CXX", compiler_exe().c_str());   // the compiler that comes with the game, for what is first seen while playing
     // the Xbox button icons (gpu.cpp load_button_overlays) come with the game in assets\buttons\xbox: the game's folder (cache) has none
     const std::wstring icons = g_dir + L"\\assets\\buttons\\xbox";
     SetEnvironmentVariableW(L"PS2_BUTTON_ICONS", GetFileAttributesW(icons.c_str()) != INVALID_FILE_ATTRIBUTES ? icons.c_str() : nullptr);
 #ifdef FFX_PAL
-    // widescreen: the game's HUD textures (gs.cpp wide_hud), drawn in 4:3 in the middle of the 16:9 picture
+    // 16:9: the game's HUD textures (gs.cpp wide_hud), and what else the wide picture needs to know of the game (system.cpp WideRules)
     SetEnvironmentVariableW(L"PS2_WIDE_HUD_TBP", L"3200-3FFF");
+    const std::wstring wide = rules_file(L"widescreen", L"rules.txt");
+    SetEnvironmentVariableW(L"PS2_WIDE_RULES", GetFileAttributesW(wide.c_str()) != INVALID_FILE_ATTRIBUTES ? wide.c_str() : nullptr);
 #endif
     // Recomp Achievements (system.cpp): the recomp's id and version for the launcher; it does nothing unless RecompLauncher started the game
     std::string ver = read_text(g_dir + L"\\VERSION");
@@ -2799,13 +3436,15 @@ static long run_game(bool wait_and_report) {
     SetEnvironmentVariableW(L"PS2_ACH_ID", nullptr);
     SetEnvironmentVariableW(L"PS2_ACH_VERSION", from_utf8(ver).c_str());
     // the achievement events' rules on the RAM (system.cpp achievements::events) come with the game in assets\achievements
-    const std::wstring events = g_dir + L"\\assets\\achievements\\events.txt";
+    const std::wstring events = rules_file(L"achievements", L"events.txt");
     SetEnvironmentVariableW(L"PS2_ACH_EVENTS", GetFileAttributesW(events.c_str()) != INVALID_FILE_ATTRIBUTES ? events.c_str() : nullptr);
+    SetEnvironmentVariableW(L"PS2_ACH_SEEN", (saves_dir() + L"\\achievements.txt").c_str());   // which of them were seen, in any save or session: the platinum needs them all
     // the Cheats switched on (system.cpp cheats::), with their rules from assets\cheats
     std::wstring on;
     for (int i = 0; i < kCheatCount; ++i)
         if ((g_set.cheats >> i) & 1) on += (on.empty() ? L"" : L",") + from_utf8(kCheats[i].name);
-    const std::wstring cheat_rules = g_dir + L"\\assets\\cheats\\cheats.txt";
+    if (g_set.no_battles) on += (on.empty() ? L"" : L",") + std::wstring(L"noenc");   // (not a cheat, by the same way)
+    const std::wstring cheat_rules = rules_file(L"cheats", L"cheats.txt");
     SetEnvironmentVariableW(L"PS2_CHEATS", on.empty() ? nullptr : on.c_str());
     // Al Bhed subtitles translated: host flag 1, which switches the game's test of the primers found (patches/widescreen.toggles) as if
     // all were found, for the text only: the save keeps its primers, and the letters show in the colour of translated Al Bhed
@@ -2819,8 +3458,11 @@ static long run_game(bool wait_and_report) {
     const std::wstring game_options = g_dir + L"\\assets\\cheats\\options.txt";
     SetEnvironmentVariableW(L"PS2_GAME_OPTIONS", GetFileAttributesW(game_options.c_str()) != INVALID_FILE_ATTRIBUTES ? game_options.c_str() : nullptr);
     // the film skip (Triangle twice while a film plays): where the game keeps the frame of the film it shows
-    const std::wstring film = g_dir + L"\\assets\\film\\film.txt";
+    const std::wstring film = rules_file(L"film", L"film.txt");
     SetEnvironmentVariableW(L"PS2_FILM_FILE", GetFileAttributesW(film.c_str()) != INVALID_FILE_ATTRIBUTES ? film.c_str() : nullptr);
+    // the names of the five discs' saves: each disc shows, loads and saves over the ones the others made (engine iop/save_names.hpp)
+    const std::wstring save_names = g_dir + L"\\assets\\saves\\saves.txt";
+    SetEnvironmentVariableW(L"PS2_SAVE_NAMES", GetFileAttributesW(save_names.c_str()) != INVALID_FILE_ATTRIBUTES ? save_names.c_str() : nullptr);
     // the versions of the draw program the game uses (gpu.cpp warm_variants): built at the start beside the game, so the first battle
     // entry after an update does not wait for them (21/12)
     const std::wstring variants = g_dir + L"\\assets\\effects\\gpu-variants.txt";
@@ -2844,12 +3486,16 @@ static long run_game(bool wait_and_report) {
     DeleteFileW(progress_file.c_str());
     SetEnvironmentVariableW(L"PS2_EE_LIVE_RESCAN", beside ? L"1" : nullptr);
     SetEnvironmentVariableW(L"PS2_PRE_PROGRESS", beside ? progress_file.c_str() : nullptr);
+    if (only_environment) return 0;
     STARTUPINFOW si{};
     si.cb = sizeof si;
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, g_dir.c_str(), &si, &pi)) return -1;
     CloseHandle(pi.hThread);
     if (g_win) ShowWindow(g_win, SW_HIDE);
+#ifdef FFX_PAL
+    g_game_on = true;
+#endif
     const ULONGLONG began = GetTickCount64();
     if (beside) {
         HANDLE game = nullptr;
@@ -2902,13 +3548,21 @@ static bool chosen_card_ok() {
     if (g_win) InvalidateRect(g_win, nullptr, FALSE);
     return false;
 }
+#include "pc_test.inc"   // the test of a PC that runs by itself, where there is a test.txt
 static void launch() {
+    if (pc_test::wanted() && pc_test::run()) {
+        if (g_win) ShowWindow(g_win, SW_SHOW), SetForegroundWindow(g_win);
+        return;
+    }
     if (run_game(true) < 0) {
         MessageBoxW(g_win, T(L"Could not start the game's program (recompdata\\build\\ps2run.exe).", L"Não foi possível iniciar o programa do jogo (recompdata\\build\\ps2run.exe)."),
                     L"FFX Recomp", MB_ICONERROR);
         if (g_win) ShowWindow(g_win, SW_SHOW);
         return;
     }
+#ifdef FFX_PAL
+    for (int i = 0; g_copying >= 0 && i < 1200; ++i) Sleep(100);   // (a copy of the voices still going on ends first: two minutes at most)
+#endif
     DestroyWindow(g_win);
 }
 static void play() {
@@ -2963,13 +3617,13 @@ static bool start_making(int what) {   // 1 the scenery, 2 the films
     make_dirs(what == 2 ? films_dir() : scenery_dir());
     std::string keys = read_text(keys_path());
     keys = ini_set(keys, "scale", "scale = " + std::to_string(what == 2 ? 1 : kScales[scale_index()]));
-    std::vector<std::wstring> env = {L"PS2_WINDOW_HIDDEN=1", L"SDL_AUDIODRIVER=dummy", L"PS2_EE_LIVE=1", L"PS2_HD_SCENERY_NET=" + g_dir + L"\\assets\\effects\\hd-scenery.net", L"PS2_HD_SCENERY_DIR=" + scenery_dir(),
+    std::vector<std::wstring> env = {L"PS2_MODS=", L"PS2_MODS_DUMP=", L"PS2_WINDOW_HIDDEN=1", L"SDL_AUDIODRIVER=dummy", L"PS2_EE_LIVE=1", L"PS2_HD_SCENERY_NET=" + g_dir + L"\\assets\\effects\\hd-scenery.net", L"PS2_HD_SCENERY_DIR=" + scenery_dir(),
                                      std::wstring(L"PS2_GPU_BACKEND=") + (g_set.api ? L"dx12" : L"vulkan")};
     if (what == 2) for (const std::wstring &v : {std::wstring(L"PS2_HD_SCENERY=0"), std::wstring(L"PS2_HD_TEXTURES=0"), std::wstring(L"PS2_FILM_HD=2"), L"PS2_HD_FILMS_ALL=" + disc_arg(), L"PS2_HD_FILMS_DIR=" + films_dir(), L"PS2_HD_FILMS_PROGRESS=" + tmp + L"\\progress.txt"}) env.push_back(v);
     else for (const std::wstring &v : {std::wstring(L"PS2_HD_SCENERY=1"), L"PS2_HD_SCENERY_ALL=" + disc_arg(), L"PS2_HD_SCENERY_PROGRESS=" + tmp + L"\\progress.txt"}) env.push_back(v);
     write_text(tmp + L"\\keys.ini", keys);
     Proc *p = new Proc;
-    if (!start_proc(*p, game_program(), L"--disc " + q(disc_arg()) + L" --window --pal --game-dir " + q(cache_dir()) + L" --memcard " + q(tmp + L"\\card.ps2") + L" --quick-dir " + q(tmp) + L" --no-record",
+    if (!start_proc(*p, game_program(), L"--disc " + q(disc_arg()) + (ntsc_disc() ? L" --window --ntsc --game-dir " : L" --window --pal --game-dir ") + q(cache_dir()) + L" --memcard " + q(tmp + L"\\card.ps2") + L" --quick-dir " + q(tmp) + L" --no-record",
                     env)) {
         delete p;
         return false;
@@ -3119,9 +3773,11 @@ static void choose(int k) {
         InvalidateRect(g_win, nullptr, FALSE);
         return;
     }
-    if (w.iso) {
+    if (w.texts) choose_text(k);
+    else if (w.voices_iso) choose_voices(k);
+    else if (w.iso) {
         if (k == 0) choose_iso(g_win);
-        else if (!g_disc.empty()) { g_iso.clear(); save_iso(); }
+        else if (!g_disc.empty()) { g_iso.clear(); save_iso(); bring_disc(); }
     } else if (w.folder) {
         if (k == 0) choose_textures();
         else g_textures.clear();
@@ -3132,6 +3788,8 @@ static void choose(int k) {
     } else if (k >= 0 && k < static_cast<int>(w.values.size())) {
         if (w.value) *w.value = k;
         else set_look_index(k);
+        if (w.value == &g_set.letters) g_set.letters_auto = false;
+        if (w.value == &g_set.voices) voices_changed();
     }
     save_settings();
     InvalidateRect(g_win, nullptr, FALSE);
@@ -3154,7 +3812,7 @@ static void on_command(int id) {
     if (id != 901) g_confirm_compile = false;
     if (id != 1101) g_confirm_keys = false;
     if (id >= 1000 && id < 1100) { g_capture = id - 1000; InvalidateRect(g_win, nullptr, FALSE); return; }
-    if (id >= 1200 && id < 1200 + kTabCount) { g_tab = id - 1200; g_focus = 0; g_open = -1; InvalidateRect(g_win, nullptr, FALSE); return; }
+    if (id >= 1200 && id < 1200 + kTabCount) { g_tab = id - 1200; if (g_tab == 7) read_mods(); g_focus = 0; g_open = -1; InvalidateRect(g_win, nullptr, FALSE); return; }
     if (id == 1100) { g_mode = kSettings; g_capture = -1; InvalidateRect(g_win, nullptr, FALSE); return; }
     if (id == 1101) {
         if (!g_confirm_keys) { g_confirm_keys = true; InvalidateRect(g_win, nullptr, FALSE); return; }
@@ -3190,7 +3848,9 @@ static void on_command(int id) {
         start_prepare();
     } else if (id == 902) {
         DeleteFileW((saves_dir() + L"\\auto_resolution.txt").c_str()), try_60_again(), keep_60(false);   // (Auto forgets what it learnt, as with Default settings in the quick menu)
+        const bool ja = g_set.ja_text;   // (the disc in use stays)
         g_set = default_settings();
+        g_set.ja_text = ja;
         save_settings();
         InvalidateRect(g_win, nullptr, FALSE);
     } else if (id == 907) {   // this tab's settings back to the default
@@ -3291,6 +3951,21 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_ERASEBKGND: return 1;
     case WM_TIMER:   // once a second: the Picture tab's comparison shows the next choice (compare.inc)
+#ifdef FFX_PAL
+        {   // the copy of the voices goes on
+            static bool was = false;
+            static int seconds = 0;
+            if (g_mode == kSettings && g_tab == 6 && ++seconds % 5 == 0) {
+                const size_t had = have_discs().size();
+                if (have_discs(true).size() != had) InvalidateRect(w, nullptr, FALSE);
+            }
+            const bool now = g_copying >= 0;
+            if ((now || was) && g_mode == kSettings && g_tab == 6) InvalidateRect(w, nullptr, FALSE);
+            was = now;
+            if (const int why = now ? 0 : g_copy_failed.exchange(0)) MessageBoxW(w, why == 1 ? T(L"There is not enough free space on this drive for the voices (about 700 MB).", L"Não há espaço livre suficiente neste disco para as vozes (cerca de 700 MB).") : T(L"The voices could not be copied from that disc image.", L"Não foi possível copiar as vozes dessa imagem de disco."), L"FFX Recomp", MB_ICONWARNING);
+        }
+#endif
+        if (static int beat = 0; g_mode == kSettings && g_tab == 7 && !g_card_ask && ++beat % (g_mods_heavy ? 15 : 3) == 0 && read_mods()) g_focus = std::min(g_focus, static_cast<int>(rows().size()) - 1), InvalidateRect(w, nullptr, FALSE);   // (a folder put there while the tab is open)
         if (wp == 7 && g_mode == kSettings && (g_tab == 1 || g_tab == 2 || g_tab == 5) && !g_card_ask) {
             compare::start();
             if (compare::tick()) InvalidateRect(w, g_open < 0 && !g_lang_open ? &g_box : nullptr, FALSE);
@@ -3306,6 +3981,9 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_MOUSELEAVE: mouse_over(w, -1); return 0;
+    case WM_MOUSEWHEEL:
+        if (g_mode == kSettings && g_tab == 7 && g_open < 0 && !g_card_ask && scroll_mods(GET_WHEEL_DELTA_WPARAM(wp) > 0 ? -1 : 1)) InvalidateRect(w, nullptr, FALSE);
+        return 0;
     case WM_SETCURSOR:
         if (LOWORD(lp) == HTCLIENT) { SetCursor(LoadCursorW(nullptr, g_hover >= 0 && g_hover != 1999 && g_hover != 3299 ? IDC_HAND : IDC_ARROW)); return TRUE; }
         break;
@@ -3361,6 +4039,7 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             on_command(1200 + tab_beside(g_tab, back ? -1 : 1));
             return 0;
         }
+        if (g_tab == 7 && ((wp == VK_UP && g_focus == 1 && scroll_mods(-1)) || (wp == VK_DOWN && g_focus == kModRows && scroll_mods(1)))) { InvalidateRect(w, nullptr, FALSE); return 0; }   // (more mods than the window has room for)
         if (wp == VK_UP) { g_focus = (g_focus + static_cast<int>(rows().size()) - 1) % static_cast<int>(rows().size()); InvalidateRect(w, nullptr, FALSE); }
         else if (wp == VK_DOWN) { g_focus = (g_focus + 1) % static_cast<int>(rows().size()); InvalidateRect(w, nullptr, FALSE); }
         else if (wp == VK_LEFT) step(g_focus, -1);
@@ -3465,8 +4144,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     g_dir = folder_of_this();
     // the arguments Recomp Launcher passes (recomplauncher.json): --prepare / --play, --game=<disc> (or --game <disc>), --data <folder>
-    bool do_prepare = false, do_play = false, program_only = false;
-    std::wstring game_arg, data_arg;
+    bool do_prepare = false, do_play = false, program_only = false, this_disc = false;   // (this_disc: the window's own start of the build, with the disc chosen in it)
+    std::wstring game_arg, data_arg, voices_arg;   // (voices_arg: --voices=<the first Japanese disc>, an extra of Recomp Launcher's setup)
     {
         int argc = 0;
         LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -3475,9 +4154,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
             if (a == L"--prepare") do_prepare = true;
             else if (a == L"--play") do_play = true;
             else if (a == L"--program-only") program_only = true;
+            else if (a == L"--this-disc") this_disc = true;
             else if (a.rfind(L"--game=", 0) == 0) game_arg = a.substr(7);
             else if (a == L"--game" && i + 1 < argc) game_arg = argv[++i];
             else if (a.rfind(L"--data=", 0) == 0) data_arg = a.substr(7);
+            else if (a.rfind(L"--voices=", 0) == 0) voices_arg = a.substr(9);
             else if (a == L"--data" && i + 1 < argc) data_arg = argv[++i];
         }
         if (argv) LocalFree(argv);
@@ -3489,11 +4170,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     }
     data_arg = windows_path(data_arg);
     game_arg = windows_path(game_arg);
+    voices_arg = windows_path(voices_arg);
     g_data = data_arg.empty() ? g_dir + L"\\recompdata" : data_arg;
     while (g_data.size() > 3 && (g_data.back() == L'\\' || g_data.back() == L'/')) g_data.pop_back();
     make_dirs(g_data);
     move_to_savefiles();
     load_language();
+#ifdef FFX_PAL
+    if (!voices_arg.empty() && exists(voices_arg)) {
+        std::string raw;
+        g_voices_iso = voices_arg, g_voices_new = !(ini_get_raw(read_text(launcher_ini()), "voices_given", raw) && from_utf8(raw) == voices_arg);
+    }
+#endif
     if (!exists(g_dir + L"\\sdk\\build_id")) {
         if (!do_prepare && !do_play)
             MessageBoxW(nullptr, (T(L"A file of the game is missing:\n\n", L"Falta um ficheiro do jogo:\n\n") + g_dir + L"\\sdk\\build_id\n\n" +
@@ -3506,7 +4194,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         g_out = GetStdHandle(STD_OUTPUT_HANDLE);
         std::wstring others;
         g_disc = find_disc(others);
-        if (!game_arg.empty()) g_iso = game_arg;
+        if (!game_arg.empty() && this_disc) g_iso = game_arg;
+        else if (!game_arg.empty()) take_game(game_arg);
         else load_iso();
         if (g_disc.empty() && g_iso.empty()) { say("error no disc image (--game=<file>)"); return kBuildWrongDisc; }
         const int code = build_game(disc_arg(), program_only);
@@ -3530,9 +4219,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     if (do_play && rl_mode == L"bigpicture") {
         std::wstring others;
         g_disc = find_disc(others);
-        if (!game_arg.empty()) g_iso = game_arg;
+        if (!game_arg.empty()) take_game(game_arg);
         else load_iso();
         load_settings();
+        bring_disc();
         if (!program_built()) return kBuildNotBuilt;
         if (g_moved.why >= 0) {   // (no window of ours here: the game says it)
             wchar_t note[300];
@@ -3542,14 +4232,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
             else std::swprintf(note, 300, T(L"Preset changed to %ls: it fits your %ls better", L"Predefinição mudada para %ls: serve melhor à tua %ls"), preset_label(g_moved.to), short_card(used ? used->name : L"").c_str());
             SetEnvironmentVariableW(L"PS2_START_NOTE", note);
         }
+        if (pc_test::wanted() && pc_test::run()) return 0;
         const long code = run_game(false);
         return code < 0 ? kBuildNotBuilt : static_cast<int>(code);
     }
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     std::wstring others;
     g_disc = find_disc(others);
-    load_iso();
-    if (!game_arg.empty()) g_iso = game_arg;   // the copy Recomp Launcher passes (--play --game=...)
+    if (!game_arg.empty()) take_game(game_arg);   // the copy Recomp Launcher passes (--play --game=...)
+    else load_iso();
     if (g_disc.empty() && g_iso.empty()) {
         std::wstring ask = T(L"The disc of ", L"O disco de ") + std::wstring(kWrongDisc) + T(L" is not in:\n", L" não está em:\n") + g_dir + L"\\games\\ffx\n\n" +
                            T(L"Do you want to choose where its .iso image is?", L"Queres escolher onde está a imagem .iso?");
@@ -3566,11 +4257,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     }
     move_to_savefiles();
     load_settings();
+    bring_disc();
+#ifdef FFX_PAL
+    DeleteFileW((voices_copy() + L".part").c_str());   // a copy of the voices the last run did not finish
+#endif
     wchar_t said[MAX_PATH];
     if (GetEnvironmentVariableW(L"FFX_LAUNCHER_SAY", said, MAX_PATH)) {   // (tests) the preset of this PC, and the settings as they were read; then they are written
         const auto on = [](bool b) { return b ? "on" : "off"; };
-        const std::string t = std::string("pc=") + kPresetNames[pc_preset()] + " auto=" + std::to_string(kScales[auto_scale()]) + "x preset=" + kPresetNames[current_preset()] + " scale=" + (g_set.res ? std::to_string(kScales[g_set.res - 1]) : "auto") +
-                              " aa=" + std::to_string(g_set.aa) + " look=" + std::to_string(g_set.look) + " text=" + std::to_string(g_set.text) + " hd=" + on(g_set.hd) + (g_set.hd_auto ? "(auto)" : "") + " world=" + on(g_set.world_hd) + " films=" + on(g_set.film_hd) +
+        const std::string t = std::string("pc=") + kPresetNames[pc_preset()] + " auto=" + std::to_string(kScales[auto_scale()]) + "x preset=" + kPresetNames[shown_preset()] + " scale=" + (g_set.res ? std::to_string(kScales[g_set.res - 1]) : "auto") +
+                              " aa=" + std::to_string(g_set.aa) + " look=" + std::to_string(g_set.look) + " text=" + std::to_string(g_set.text) + " hd=" + on(g_set.hd) + (g_set.hd_auto ? "(auto)" : "") + " world=" + on(g_set.world_hd) + " films=" + on(g_set.film_hd) + " letters=" + (!g_set.letters_auto && g_set.letters == 2 ? "slim" : on(g_set.letters_auto ? letters_by_hd() : g_set.letters != 0)) + (g_set.letters_auto ? "(auto)" : "") +
                               " distant=" + std::to_string(g_set.distant) + " detail=" + on(g_set.detail) + " deck=" + on(g_set.deck) + " fps60=" + on(g_set.fps60) + (g_moved.why >= 0 ? std::string(" MOVED from ") + kPresetNames[g_moved.from] + ", why " + std::to_string(g_moved.why) : "") + "\n";
         save_settings();
         write_text(said, t);
@@ -3747,8 +4442,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
             save_shot(std::wstring(shot) + L"_tab1_" + from_utf8(lang_code(l)) + L".png");
             g_tab = 5, g_focus = 0;
             save_shot(std::wstring(shot) + L"_tab5_" + from_utf8(lang_code(l)) + L".png");
-            g_tab = 4, g_focus = 0;
-            save_shot(std::wstring(shot) + L"_tab4_" + from_utf8(lang_code(l)) + L".png");
+            for (const int t : {2, 3, 4, 6, 7}) {
+                g_tab = t, g_focus = 0;
+                save_shot(std::wstring(shot) + L"_tab" + std::to_wstring(t) + L"_" + from_utf8(lang_code(l)) + L".png");
+            }
             g_tab = 0;
         }
         set_lang(1);
@@ -3797,6 +4494,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
             for (size_t i = 0; i < fr.size(); ++i)
                 if (fr[i].toggle == &g_set.film_skip) g_focus = static_cast<int>(i);
             save_shot(std::wstring(shot) + L"_tab0_" + from_utf8(lang_code(l)) + L".png");
+            for (size_t i = 0; i < fr.size(); ++i)
+                if (fr[i].toggle == &g_set.no_battles) g_focus = static_cast<int>(i);
+            save_shot(std::wstring(shot) + L"_r3_" + from_utf8(lang_code(l)) + L".png");
         }
         for (int l = 0; l < kLangCount; ++l) {   // 60 Hz chosen (its warning), the list open, in every language
             const bool f = g_set.fps60, h = g_set.hz60;

@@ -1,0 +1,23 @@
+# Final Fantasy X International (Japan, SLPS-25088, the first edition): mistakes in the game's own data that Square corrected in the European version, mended in memory as the game loads them
+# (runtime/src/system.cpp fixes, PS2_FIXES_FILE; toggles.txt has the "hook" line). All numbers in hex. Only places and numbers: nothing of the game is here.
+
+# Besaid, the village: Dark Valefor's scene could stop for good, for the whole save, depending on where the people of the village were at the last visit. While Dark Valefor is not beaten and the airship
+# is there, the European version does not start the people who walk about; here three of them (and whoever starts them all) do not look. Four jumps of the room's script go to their way out instead.
+fix dark-valefor at 14E9F8 s4
+when u16 319D3C from 951        # the story: from the airship on (2385)
+when u8 319DD9 without 80       # Dark Valefor beaten
+is 0 31305645                   # a room's file (EV01)
+word 23884 41C7 4574
+word 23C74 714A 7509
+word 242D4 C66F C6F1
+word 25038 15877 15B49
+
+# Bikanel, in front of the ruins of Home: with the airship, whoever spoke to one of the two Al Bhed at the door from as close as possible, pressing the button all the time, slipped past them into Home, where the
+# story began again from there (the "Home glitch"). In the European version these two say nothing while Dark Ifrit has not come; here, when that is so, their talk goes to an entry of theirs that does nothing.
+fix home-door at 14E9F8 s4
+when u8 319DDA without 2        # Dark Ifrit is there (called and not beaten yet)
+is 0 31305645                   # a room's file (EV01)
+is 1578 616B6962                # its name: bika0300
+is 157C 30303330
+word 11CFC 25D9 2644
+word 11D3C 26A9 2714

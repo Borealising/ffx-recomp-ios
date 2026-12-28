@@ -22,7 +22,7 @@ with open(sys.argv[3], 'w', newline='\n') as out:
 with open(sys.argv[5], 'w', newline='\n') as out:
     for line in open(sys.argv[4]):
         body = line.split('#')[0].split()
-        if len(body) >= 4:
+        if len(body) >= 4 or (len(body) == 2 and body[1] == 'hook'):   # (an instruction switched, or a place the runtime looks at)
             addr = int(body[0], 16)
             rest = line[line.index(body[0]) + len(body[0]):]
             out.write('%08X%s' % (moved(addr, steps), rest if rest.endswith('\n') else rest + '\n'))

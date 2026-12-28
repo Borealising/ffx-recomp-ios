@@ -1,0 +1,99 @@
+# Final Fantasy X International (NTSC-J, SLPS-25088): achievement events from the game's RAM (framework.md 8.4, PS2_ACH_EVENTS)
+# The save data starts at 0x3194D0 (the PC version's 0xD2CA90); offsets from Karifean's ffxdataparser (ScriptConstants)
+# and the FFX TAS (story values of its saves). Story progress ("GameMoment") is the u16 at 0x3194D0+0xBEC.
+
+# The gate: the area the party is in (save data +0x0E, u16), 0 at the title and while a new game is set up (New Game, the Sphere
+# Grid choice), 7 from the opening scene on and never 0 in a game. It is 7 too in the short logo scene after power-on (frames
+# ~1049-1328 of a power-on run), whose data no rule holds (checked 2026-12-22 with the replay of a new game). Until 1.0.10 the
+# gate was the story >= 13 (the first battle), which held the first two achievements back until then.
+gate u16 0x31915E != 0
+jump u16 0x319D3C 100             # story moving by more than 100 at once: a save was loaded
+
+# story: the value the game sets at the moment itself, from the rooms' programs (2026-12-27: all 41 were gone through; up to 1.0.13 some were those of the next save of a TAS, a while before or after): the harbour of Luca 401
+# (lchb0201), the north end of the Highroad 787 (mihn0600), right after Seymour 1545 (mcyt0600), Natus 2290 (stbv0100) and Flux 2625 (mtgz0800), after Yunalesca 2830 (dome0600); Sin 3205 (sins0000), the last battle won 3400
+# Listen to My Story: the FINAL FANTASY X logo after New Game (frame ~10150 of the replay; 0x58E9E8 is 1 while a FINAL FANTASY X
+# logo is up, the story is still 0). The power-on logo scene sets the same flag, but there save data +0x03 and +0x2B still hold the
+# 1 of the power-on data, which New Game clears. The story reaches 2 when the dock scene begins (and any loaded save has more).
+event story_start     u16 0x319D3C == 0 and u8 0x58E568 == 1 and u8 0x319153 == 0 and u8 0x31917B == 0
+event story_start     u16 0x319D3C >= 2
+event reach_luca      u16 0x319D3C >= 401
+event highroad_end    u16 0x319D3C >= 787
+event boss_seymour    u16 0x319D3C >= 1545
+event boss_natus      u16 0x319D3C >= 2290
+event boss_flux       u16 0x319D3C >= 2625
+event pilgrimage_end  u16 0x319D3C >= 2830
+event enter_sin       u16 0x319D3C >= 3205
+event game_end        u16 0x319D3C >= 3400
+
+# aeons: party member 8 + n, flags byte at +0x28 of each 0x94-byte member (save data +0x55D0), bit 0 = joined
+event aeon_valefor    u8 0x31EBE8 &1 == 1
+event aeon_ifrit      u8 0x31EC7C &1 == 1
+event aeon_ixion      u8 0x31ED10 &1 == 1
+event aeon_shiva      u8 0x31EDA4 &1 == 1
+event aeon_bahamut    u8 0x31EE38 &1 == 1
+event aeon_anima      u8 0x31EECC &1 == 1
+event aeon_yojimbo    u8 0x31EF60 &1 == 1
+event aeon_magus      u8 0x31EFF4 &1 == 1
+
+# side quests (save data offsets)
+event primers_all     u8 0x319D9C >= 26         # +0xC4C Al Bhed Primers collected
+event jecht_spheres   u8 0x319DCF >= 9          # +0xC7F Jecht Spheres found (9 to find; the 100% saves have 9)
+event lightning_200   u16 0x319550 >= 200       # +0x400 most lightning bolts dodged in a row
+event celestial_one   u8 0x319D89 != 0          # +0xC39 Celestial Weapons obtained (one bit each)
+event celestial_all   u8 0x319DBD &0x7F == 0x7F # +0xC6D Celestial Weapons at full power, all seven
+# Monster Arena creations unlocked, one bit each: +0x28C the 13 of the areas and the 14 of the species (u32), +0x290 the 8 original ones (nagi0700, the arena's room: set as each new one is told)
+event arena_first     u32 0x3193DC != 0
+event arena_first     u8 0x3193E0 != 0
+
+# Dark Aeons: save data +0xC89..+0xC90, bit 0x80 = beaten (set in both 100% saves; a recruited Yojimbo alone shows 0x01)
+event dark_valefor    u8 0x319DD9 &0x80 != 0
+event dark_ifrit      u8 0x319DDA &0x80 != 0
+event dark_ixion      u8 0x319DDB &0x80 != 0
+event dark_shiva      u8 0x319DDC &0x80 != 0
+event dark_bahamut    u8 0x319DDD &0x80 != 0
+event dark_yojimbo    u8 0x319DDE &0x80 != 0
+event dark_anima      u8 0x319DDF &0x80 != 0
+event dark_magus      u8 0x319DE0 &0x80 != 0
+
+# Expert Sphere Grid: the Expert grid has 828 nodes (2 bytes each from save data +0x21EC), the Standard one 857: node 856 is empty
+# (written when the choice is confirmed; with the gate above it fires at the next check, about 2 s after "Yes")
+event expert_grid     u8 0x31B33C != 0 and u16 0x31B9EC == 0
+
+# key items: bitfield at save data +0x448C (ids from the game's key item table: 36 Sun Sigil, 43 Saturn Sigil, 45 Jupiter Sigil, 49 Mercury Sigil)
+event chocobo_zero    u8 0x31D5E0 &0x10 != 0    # Sun Sigil: Catcher Chocobo in 0.0
+event blitz_cup       u8 0x31D5E1 &0x20 != 0    # Jupiter Sigil: blitzball prize
+event butterflies     u8 0x31D5E1 &0x08 != 0    # Saturn Sigil: Macalania butterfly hunt (up to 1.0.13 the Mercury Sigil by mistake, which is the Cactuars': a player's report, 2026-12-27)
+
+# Overdrive Modes learned: party member +0x84 (17 bits); one line per character, any of them
+event overdrive_full  u32 0x31E7A4 &0x1FFFF == 0x1FFFF
+event overdrive_full  u32 0x31E838 &0x1FFFF == 0x1FFFF
+event overdrive_full  u32 0x31E8CC &0x1FFFF == 0x1FFFF
+event overdrive_full  u32 0x31E960 &0x1FFFF == 0x1FFFF
+event overdrive_full  u32 0x31E9F4 &0x1FFFF == 0x1FFFF
+event overdrive_full  u32 0x31EA88 &0x1FFFF == 0x1FFFF
+event overdrive_full  u32 0x31EB1C &0x1FFFF == 0x1FFFF
+
+# 99999 damage to an enemy: a battle keeps 31 fighters of 0xC50 bytes, 20 for the party and 11 for the enemies, in memory that lies elsewhere in each place of the game; the game's pointer to the enemies is at 0x662074
+# (0x662070: to all of them), and +0x46C of each is the damage of the last hit it took. Up to 1.0.13 this looked at a fixed place, where they lie in the Monster Arena and in few others.
+event damage_99999    u32 [0x662074]+0x46C..0x8770/0xC50 == 99999
+
+# Nemesis beaten: flag 802 of the game's own marks (one bit each from save data +0x3DCC; 768 to 802 are the 35 arena creations beaten, in the order of the arena's program, nagi0700, which sets each after the win).
+# Up to 1.0.13 this read +0x412B, which went up at each win in the tests, but is how many there are of the item in the 96th place of the inventory: a bag with that many kinds of items was enough
+# (a player's report, 2026-12-27).
+event boss_nemesis    u8 0x31CF80 &0x04 != 0
+
+# Penance beaten: it unlocks (+0xC91 = 2) with an airship destination (+0xC82 bit 0x08) that goes away when it is beaten
+event boss_penance    u8 0x319DE1 == 2 and u8 0x319DD2 &0x08 == 0
+
+# Omega Weapon beaten: Omega Ruins progress (+0x3BE) bit 0x04 (set by the win in the test, ruins flag reset to 0x01 first)
+event boss_omega      u8 0x31950E &0x04 != 0
+
+# All Destruction Sphere treasures: Anima seals (+0xC5C), one bit for each of the six Cloisters of Trials: Besaid 01, Kilika 02, Djose 04, Macalania 08, Bevelle 10, Zanarkand 20. (40 is the six statues of Baaj, touched later:
+# up to 1.0.13 this waited for them too)
+event destruction_all u8 0x319DAC &0x3F == 0x3F
+
+# Luca blitzball match won: story flag +0xC1C (1 after the win; 0 after a loss, before the match, in every TAS save; 1 in both 100% saves)
+event luca_win       u8 0x319D6C != 0
+
+# The platinum, "The Whole Story": every other achievement of the list. moments: what a save does not keep (a finished game, a hit of 99999). without: not in the list
+all everything moments game_end damage_99999 without overdrive_full

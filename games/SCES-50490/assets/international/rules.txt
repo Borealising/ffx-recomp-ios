@@ -1,0 +1,48 @@
+# Final Fantasy X (the five European discs): what the wide picture needs to know of the game, beside the instructions switched in patches/widescreen.toggles.
+# The numbers are those of 16:9; those of 16:10 come from them (a third number is its own). What each word means: runtime/src/system.cpp, WideRules (ps2-native-recomp). Addresses are the game's memory, the same in the five discs.
+
+# A room that is a painting: the game's camera is held by a picture. And the menus of blitzball (room 347), which have one behind them with the camera free.
+flat u32 0x313F60
+flat u16 0x319150 347
+# One picture that has to be seen whole: the logos (room 348) and the title (room 23). The band across the title, its lines 83 to 221, goes from side to side of the screen; the O
+# of "PlayOnline" (columns 411 to 436, down to line 87) stands into it from above and stays as it is.
+whole u16 0x319150 348 100
+whole u16 0x319150 23 100
+band 83 222 411 437 88
+# A menu, a shop, the memory card. The dark blue bars and the thin grey lines that part a page.
+page u8 0x3235E0
+edge 0x272A5B 8
+edge 0x787878
+# The sphere grid.
+spread u8 0x3260B8
+# The horizontal scale of the three cameras: 0.8, 0.6462 in 16:9 and 0.7179 in 16:10.
+camera 0x313F80 0x3F4CCCCD 0x3F256A57 0x3F37CB7D
+camera 0x314140 0x3F4CCCCD 0x3F256A57 0x3F37CB7D
+camera 0x314300 0x3F4CCCCD 0x3F256A57 0x3F37CB7D
+# The marks over the figures (who acts, who is aimed at).
+as_is 2 3 0
+# The HUD of a battle, at the sides of the screen: help, turn order, party, commands and their windows.
+hud u32 0x324620
+place hud s16 0x323F88 45 -40
+place hud s16 0x323F94 206 291
+place hud s16 0x324CA2 130 45
+place hud s16 0x323FF6 438 523
+place hud s16 0x323FE0 21 -64
+place hud s16 0x323ED0 0 -85
+place hud s16 0x323EE4 0 -85
+windows 0x324640 0xCC 8 1 -85 0x56 0x6C 0x70 0x74
+frames 0x68FD60 0x40 -85 bhline bnormal bnormallay bnormale bnormalelay bnormall bnormalllay bnormalt bnormaltlay bleftw bleftwlay brightw brightwlay bsub bsublay bclose bevent beventlay blimit blimitlay btwo btwolay
+# The width of the copy of the last picture that a menu comes over.
+place page s32 0x4F3FEC 0x43800000 0x43B00000 0x43A00000
+# The small map (and the radar of blitzball) in its corner.
+corner 36 20
+
+# The Monster Arena's pages (the areas, and the fiends of one): one picture with everything on it, drawn at this depth. It fills the screen: its sides as they are and its
+# middle wider; what lies on it goes with its own half, and the window that asks stays in the middle.
+fill 0xFFFFF
+# The help's pages have one too, but text and pictures from side to side: they stay together in the middle, as on any other page, and the picture (known by its place in the video memory) is
+# drawn out between the webs in its corners and the sign in its middle, where it is plain: its columns 110 to 177 and 351 to 402.
+gather 0x2F04 110 177 351 402
+
+# Room 382 is the airship's map: a menu over a map in 3D. The map is as wide as the screen; the windows, the help and the numbers belong to the left side.
+map u16 0x319150 382

@@ -10,14 +10,15 @@ static const Shot kShots[] = {
     {"base", ""}, {"aa_off", "smaa=off"}, {"fxaa", "smaa=off;look=sharp_edges"}, {"soft", "look=soft"}, {"crisp", "look=crisp"},
     {"x1", "scale=1"}, {"x2", "scale=2"}, {"x3", "scale=3"}, {"text_soft", "sharp_2d=soft"}, {"text_sharp", "sharp_2d=sharp"},
     {"detail_off", "detail=off"}, {"distant", "distant_textures=smooth"}, {"light", "scale=2;smaa=off;look=sharp_edges;sharp_2d=sharp"}, {"box", "shape=4:3"},
-    {"hd", "hd_scenery=on"}, {"balanced", "scale=3;hd_scenery=on"}, {"quality", "hd_scenery=on;hd_world=on;distant_textures=smooth"}};
+    {"hd", "hd_scenery=on;hd_letters=off"}, {"balanced", "scale=3;hd_scenery=on"}, {"quality", "hd_scenery=on;hd_world=on;distant_textures=smooth"},
+    {"wide", "shape=16:9"}, {"letters", "hd_letters=on"}, {"slim", "hd_letters=slim"}, {"wide10", "shape=16:10"}};
 static const char kBase[] = "scale = 4\nfullscreen = off\nfps = off\nvram = off\nrefresh_note = off\nshape = stretch\nlook = sharp\nsmaa = on\ntaa = off\n"
                             "sharp_2d = sharpest\nhd_scenery = off\ndetail = on\ndistant_textures = normal\nvolume = 0\n";
-enum { kPreset, kLook, kAa, kShape, kRes, kText, kHd, kDetail, kDistant, kSets };
-struct Set { const char *name; bool whole; std::vector<int> shots; };   // the pictures of an option, in the order of its choices; whole: all of the picture
+enum { kPreset, kLook, kAa, kShape, kRes, kText, kHd, kDetail, kDistant, kLetters, kSets };
+struct Set { const char *name; bool whole; std::vector<int> shots; int part = 16; };   // the pictures of an option, in the order of its choices; whole: all of the picture; part: else how much of its width (a tenth has whole words in it)
 static const Set &set_of(int s) {
-    static const Set sets[kSets] = {{"preset", false, {12, 15, 16}}, {"look", false, {0, 4, 3}}, {"aa", false, {1, 2, 0}}, {"shape", true, {13, 0}},
-                                    {"res", false, {5, 6, 7, 0}}, {"text", false, {8, 9, 0}}, {"hd", false, {0, 14}}, {"detail", false, {10, 0}}, {"distant", false, {0, 11}}};
+    static const Set sets[kSets] = {{"preset", false, {12, 15, 16}}, {"look", false, {0, 4, 3}}, {"aa", false, {1, 2, 0}}, {"shape", true, {13, 17, 20, 0}},
+                                    {"res", false, {5, 6, 7, 0}}, {"text", false, {8, 9, 0, 18}, 10}, {"hd", false, {0, 14}}, {"detail", false, {10, 0}}, {"distant", false, {0, 11}}, {"letters", false, {8, 9, 0, 18, 19}, 10}};   // (text, letters: the game's own letters with each of the filters, then the HD ones; the user's idea, 27/12)
     return sets[s];
 }
 struct Pic { int w = 0, h = 0; std::vector<unsigned char> bgr; };   // 24 bits, the rows padded to 4 bytes (as GDI+ and a .bmp have them)
@@ -44,7 +45,21 @@ static void clear_folder(const std::wstring &dir, const wchar_t *what) {
     } while (FindNextFileW(h, &fd));
     FindClose(h);
 }
-// the newest quick save of this folder ("quick_<date>_f<frame>.state") and its frame; empty: none
+// Whether a quick save was made with the disc in use: a state starts with the game's memory, which has the program's name in it
+// ("cdrom0:\SCES_504.90;1"). The game does not load one of another language's disc.
+static bool of_this_disc(const std::wstring &state) {
+    static std::wstring image;
+    static const Disc *disc = nullptr;
+    if (image != disc_arg()) image = disc_arg(), disc = disc_of(image);
+    std::FILE *f = disc ? _wfopen(state.c_str(), L"rb") : nullptr;
+    if (!f) return !disc;
+    std::string start(8192, '\0');
+    start.resize(std::fread(start.data(), 1, start.size(), f));
+    std::fclose(f);
+    const size_t at = start.find("cdrom0:\\");
+    return at == std::string::npos || start.compare(at + 8, std::strlen(disc->program), disc->program) == 0;
+}
+// the newest quick save of this folder made with the disc in use ("quick_<date>_f<frame>.state") and its frame; empty: none
 static std::wstring newest_save(unsigned long long &frame) {
     const std::wstring dir = saves_dir() + L"\\states\\";
     wchar_t one[MAX_PATH];   // FFX_COMPARE_SAVE=<name> (tests): that save
@@ -58,7 +73,7 @@ static std::wstring newest_save(unsigned long long &frame) {
         const std::wstring name = fd.cFileName;
         const size_t f = name.rfind(L"_f");
         if (f == std::wstring::npos || name.size() < 6 || name.substr(name.size() - 6) != L".state") continue;
-        if (best.empty() || CompareFileTime(&fd.ftLastWriteTime, &when) > 0) best = dir + name, when = fd.ftLastWriteTime, frame = std::wcstoull(name.c_str() + f + 2, nullptr, 10);
+        if ((best.empty() || CompareFileTime(&fd.ftLastWriteTime, &when) > 0) && of_this_disc(dir + name)) best = dir + name, when = fd.ftLastWriteTime, frame = std::wcstoull(name.c_str() + f + 2, nullptr, 10);
     } while (FindNextFileW(h, &fd));
     FindClose(h);
     return best;
@@ -148,7 +163,7 @@ static bool best_piece(const std::vector<std::shared_ptr<Pic>> &full, int w, int
     return best / (static_cast<double>(w) * h) > 0.05;
 }
 
-struct Job { std::wstring save, exe, disc, dir, gpu, compiler; unsigned long long frame = 0; int w = 0, h = 0; bool dx = false, hz60 = false; };
+struct Job { std::wstring save, exe, disc, dir, gpu, compiler, rules, letters; unsigned long long frame = 0; int w = 0, h = 0; bool dx = false, hz60 = false; };
 // One picture of the save with the lines of shot `n`, into <dir>\full_<name>.ppm. False when the program could not make it.
 static bool make(const Job &j, int n) {
     const std::wstring name = from_utf8(kShots[n].name), done = j.dir + L"\\full_" + name + L".ppm";
@@ -174,11 +189,11 @@ static bool make(const Job &j, int n) {
     Proc p;
     if (!start_proc(p, j.exe, L"--disc " + q(j.disc) + L" --window --game-dir " + q(cache_dir()) + L" --memcard " + q(tmp + L"\\card.ps2") + (j.hz60 ? L" --ntsc" : L" --pal") +
                                   L" --quick-dir " + q(tmp) + L" --no-record --load-state " + q(j.save),
-                    {L"PS2_PRESENT_SHOT=" + f3 + L":" + tmp + L"\\s", L"PS2_TEST_FRAMES=" + std::to_wstring(f + 4), L"PS2_WINDOW_HIDDEN=1",
+                    {L"PS2_MODS=", L"PS2_MODS_DUMP=", L"PS2_PRESENT_SHOT=" + f3 + L":" + tmp + L"\\s", L"PS2_TEST_FRAMES=" + std::to_wstring(f + 4), L"PS2_WINDOW_HIDDEN=1",
                      L"PS2_WINDOW_SIZE=" + std::to_wstring(j.w) + L"x" + std::to_wstring(j.h), L"PS2_NO_LIMIT=1", L"PS2_PRESENT_PACE=0", L"PS2_EE_LIVE=1",
                      // HD scenery: the pictures it needs are made while the program waits, and kept for the game
                      L"PS2_HD_SCENERY_NET=" + g_dir + L"\\assets\\effects\\hd-scenery.net", L"PS2_HD_SCENERY_DIR=" + g_data + L"\\cache\\hd_scenery", L"PS2_HD_SCENERY_WAIT=1", L"PS2_TEX_SEND_MS=0",
-                     std::wstring(L"PS2_GPU_BACKEND=") + (j.dx ? L"dx12" : L"vulkan"), L"SDL_AUDIODRIVER=dummy", L"PS2_WIDE_HUD_TBP=3200-3FFF", L"PS2_VU_CXX=" + j.compiler}))
+                     std::wstring(L"PS2_GPU_BACKEND=") + (j.dx ? L"dx12" : L"vulkan"), L"SDL_AUDIODRIVER=dummy", L"PS2_WIDE_HUD_TBP=3200-3FFF", L"PS2_HD_LETTERS_FILE=" + j.letters, L"PS2_WIDE_RULES=" + j.rules, L"PS2_VU_CXX=" + j.compiler}))
         return false;
     g_process.store(p.process);
     const ULONGLONG began = GetTickCount64();
@@ -213,7 +228,7 @@ static void work(Job j) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     make_dirs(j.dir);
     // what they were made from: another save, screen or version of these pictures makes them again
-    const std::string from = "2 " + to_utf8(j.save.substr(j.save.find_last_of(L'\\') + 1)) + " " + std::to_string(j.w) + "x" + std::to_string(j.h) + (j.dx ? " dx12" : "") + "\n";
+    const std::string from = "3 " + to_utf8(j.save.substr(j.save.find_last_of(L'\\') + 1)) + " " + std::to_string(j.w) + "x" + std::to_string(j.h) + (j.dx ? " dx12" : "") + "\n";
     if (read_text(j.dir + L"\\from.txt") != from) {
         clear_folder(j.dir, L"*.*");
         write_text(j.dir + L"\\from.txt", from);
@@ -248,7 +263,7 @@ static void work(Job j) {
         std::vector<std::shared_ptr<Pic>> pics;
         if (set_of(s).whole) for (const auto &p : full) pics.push_back(smaller(*p, std::max(1, p->w / 640)));
         else {
-            const int w = full[0]->w / 16 / 8 * 8, h = w * 5 / 8 / 8 * 8;
+            const int w = full[0]->w / set_of(s).part / 8 * 8, h = w * 5 / 8 / 8 * 8;
             int x0 = 0, y0 = 0;
             if (best_piece(full, w, h, x0, y0)) for (const auto &p : full) pics.push_back(piece(*p, x0, y0, w, h));
         }
@@ -284,7 +299,7 @@ static void start() {
     j.w = known ? static_cast<int>(std::min<DWORD>(dm.dmPelsWidth, 3840)) : 1920, j.h = known ? static_cast<int>(std::min<DWORD>(dm.dmPelsHeight, 2160)) : 1080;
     j.exe = game_program(), j.disc = disc_arg(), j.dir = folder(), j.compiler = compiler_exe(), j.dx = g_set.api != 0;
 #ifdef FFX_PAL
-    j.hz60 = g_set.hz60;
+    j.hz60 = g_set.hz60 || ntsc_disc(), j.rules = rules_file(L"widescreen", L"rules.txt"), j.letters = rules_file(L"letters", L"letters.txt");
 #else
     j.hz60 = true;
 #endif
@@ -306,17 +321,22 @@ static void stop() {   // before the game starts, and at the end: the program th
 // the option of a row (-1: none), its choice now, and what its choices are called
 static int set_of_row(const Row &r) {
     return r.preset ? kPreset : r.value == &g_set.aa ? kAa : r.value == &g_set.shape ? kShape : r.value == &g_set.res ? kRes : r.value == &g_set.text ? kText :
-           r.toggle == &g_set.hd ? kHd : r.toggle == &g_set.detail ? kDetail : r.value == &g_set.distant ? kDistant : !r.value && !r.toggle && !r.folder && !r.cheats && !r.controls && r.tab == 1 ? kLook : -1;
+           r.toggle == &g_set.hd ? kHd : r.value == &g_set.letters ? kLetters : r.toggle == &g_set.detail ? kDetail : r.value == &g_set.distant ? kDistant : !r.value && !r.toggle && !r.folder && !r.cheats && !r.controls && r.tab == 1 ? kLook : -1;
 }
 static std::wstring label(int s, int i, bool &chosen) {
     chosen = false;
     switch (s) {
-    case kPreset: chosen = current_preset() == i; return i == 0 ? T(L"Light (2x)", L"Leve (2x)") : i == 1 ? T(L"Balanced (3x)", L"Equilibrado (3x)") : T(L"Quality (4x)", L"Qualidade (4x)");
+    case kPreset: chosen = shown_preset() == i; return preset_text(i);
     case kLook: chosen = look_index() == i; return i == 0 ? T(L"Sharp", L"Nítida") : i == 1 ? T(L"Crisp", L"Pixel a pixel") : T(L"Soft", L"Suave");
     case kAa: chosen = g_set.aa == (i == 2 ? 4 : i); return i == 0 ? T(L"Off", L"Desligado") : i == 1 ? T(L"Edges (FXAA)", L"Contornos (FXAA)") : L"SMAA";
-    case kShape: chosen = g_set.shape == i; return i == 0 ? L"4:3" : T(L"Stretch to window", L"Esticar à janela");
-    case kRes: chosen = scale_index() == i; return i == 0 ? L"1x (480p)" : i == 1 ? L"2x (720p)" : i == 2 ? L"3x (1080p)" : L"4x (1440p / 4K)";
-    case kText: chosen = g_set.text == i; return i == 0 ? T(L"Soft", L"Suave") : i == 1 ? T(L"Sharp", L"Nítido") : T(L"Sharpest", L"Muito nítido");
+    case kShape: chosen = g_set.shape == i; return i == 0 ? L"4:3" : i == 1 ? L"16:9" : i == 2 ? L"16:10" : T(L"Stretch to window", L"Esticar à janela");
+    case kRes: chosen = scale_index() == i; return i == 0 ? L"1x (416p)" : i == 1 ? L"2x (832p)" : i == 2 ? L"3x (1248p)" : L"4x (1664p)";
+    case kText:
+    case kLetters: {   // the game's own letters with each filter, then the HD ones (the same with every filter)
+        const std::wstring filter = i == 0 ? T(L"Soft", L"Suave") : i == 1 ? T(L"Sharp", L"Nítido") : T(L"Sharpest", L"Muito nítido");
+        chosen = i < 3 ? g_set.text == i && (s == kText || !g_set.letters) : s == kText ? g_set.letters != 0 : g_set.letters == i - 2;
+        return i == 4 ? T(L"HD, slim (1.0.13)", L"HD finas (1.0.13)") : i == 3 ? (s == kText ? T(L"HD letters", L"Letras em HD") : L"HD") : s == kText ? filter : L"PS2 \u00B7 " + filter;
+    }
     case kHd: chosen = g_set.hd == (i == 1); return i == 0 ? T(L"Off", L"Desligado") : T(L"On", L"Ligado");
     case kDetail: chosen = g_set.detail == (i == 1); return i == 0 ? T(L"Off", L"Desligado") : T(L"On", L"Ligado");
     default: chosen = g_set.distant == i; return i == 0 ? T(L"Normal", L"Normais") : T(L"Smooth", L"Suaves");
@@ -358,7 +378,7 @@ static float draw(gp::Graphics &g, const Row *r, float x, float y, float w, floa
     // a piece fills the box: what does not fit in its height is left out above and below; each pixel stays a square
     const float sh = whole ? static_cast<float>(p->h) : static_cast<float>(p->w) * h / w, sy = whole ? 0 : (static_cast<float>(p->h) - sh) / 2;
     const gp::GraphicsState was = g.Save();
-    g.SetInterpolationMode(whole ? gp::InterpolationModeHighQualityBicubic : gp::InterpolationModeNearestNeighbor);
+    g.SetInterpolationMode(whole || static_cast<float>(p->w) > dw ? gp::InterpolationModeHighQualityBicubic : gp::InterpolationModeNearestNeighbor);
     g.SetPixelOffsetMode(gp::PixelOffsetModeHalf);
     g.DrawImage(&b, gp::RectF(dx, y, dw, h), 0, sy, static_cast<float>(p->w), sh, gp::UnitPixel);
     g.Restore(was);

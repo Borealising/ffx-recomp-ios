@@ -19,3 +19,36 @@ copy  apshare  u32 0x31FC28 from 0x31FC70 stride 4 count 7 who u8 0x31EAC8 0x94 
 # limit is 999 999 999); "paid" keeps the battle's part from counting twice again. The game empties 0x31FCBC when it goes back to the field.
 gain  gil2     u32 0x31FCBC times 2 max 999999999
 gain  gil2     u32 0x31D218 times 2 max 999999999 paid u32 0x31FCBC
+
+# No random battles: the game's own switch for them, 0x3173F7: 1 they can start, 0 they cannot (found 2026-12-27 in its program). 0x1AE658 rolls for a battle at each step and leaves at once when it is 0;
+# 0x1BF2B8 sets it, 0 when somebody wears an armour with No Encounters (bit 2 of each member's +0x4E). The battles of the story do not go through there. Switched off, the game's own answer is put back.
+# (normal: the game itself has this, so the achievements of the run stay normal; the launcher and F1 have it as an option of its own, beside the Al Bhed subtitles, and R3 switches it: 27/12)
+set   noenc    u8  0x3173F7 = 0 off 1 unless u16 0x31EAEA 0x94 18 &2 normal
+
+# The three side quests (2026-12-27; a player's idea): some bytes of the program of the room each one lives in, put there while that room is loaded (system.cpp "room"; found in the rooms' programs, `rooms`: where the game keeps the
+# address of the file of the room). Each has the hash of what must be there, so nothing is touched in another room or another edition.
+rooms 0x30BDD8
+
+# Lightning (Thunder Plains, south and north): the character dodges each bolt by himself. The game asks "was the button pressed once in the 12 pictures of the flash?"; here the answer is always yes. It counts them as always.
+room  bolts       kami0000 03848 A25F49E1 AE0100
+room  bolts       kami0300 06694 E452E5D4 AE0100
+
+# Butterflies (Macalania Woods, both hunts): instead of 30 or 40 seconds, the hunt lasts until the seven are caught (or the room is left); the clock on the screen stands still.
+room  butterflies mcfr0100 03A2D 57A7157D AE0100AE2500AE06003825AE000025AE000025AE000025AE000025AE000025AE000025AE000025AE000025AE000025AE0100D800009F1B00AE070006D70A00AE000025AE000025AE000025
+room  butterflies mcfr0200 00A17 510F8C99 AE0100AE1A00AE06003825AE000025AE000025AE000025AE000025AE000025AE000025AE000025AE000025AE000025AE0100D800009F1500AE070006D70A00AE000025AE000025AE000025
+
+# Chocobo training (Calm Lands): each "did it touch the player?" of the balls and the birds is always no, in Dodger, Hyper Dodger and Catcher Chocobo. The balloons are caught as always, and the trainer is still hit.
+room  chocobo     nagi0000 26EFA 319AC226 AEFFFF
+room  chocobo     nagi0000 2718A 319AC226 AEFFFF
+room  chocobo     nagi0000 273FC 319AC226 AEFFFF
+room  chocobo     nagi0000 275C7 26917F22 AEFFFF
+room  chocobo     nagi0000 27757 4C93F98B AEFFFF
+room  chocobo     nagi0000 278E7 4C93F98B AEFFFF
+room  chocobo     nagi0000 27A77 26917F22 AEFFFF
+room  chocobo     nagi0000 27C07 26917F22 AEFFFF
+room  chocobo     nagi0000 27D97 26917F22 AEFFFF
+room  chocobo     nagi0000 27F27 26917F22 AEFFFF
+room  chocobo     nagi0000 297D1 008F04B9 AEFFFF
+room  chocobo     nagi0000 29962 008F04B9 AEFFFF
+room  chocobo     nagi0000 29AF3 008F04B9 AEFFFF
+room  chocobo     nagi0000 29C84 008F04B9 AEFFFF

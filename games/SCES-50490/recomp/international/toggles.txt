@@ -1,0 +1,122 @@
+# FFX PAL (SCES-50490) 16:9 and 16:10: instructions the translation switches. ADDRESS NEW_WORD COND_ADDRESS VALUE, all hex: the new one runs while the halfword at
+# COND_ADDRESS has that value (*: while it is not 0). The host flags (runtime/src/system.cpp write_host_flags): 00010000 the camera is wide (in a room that is not
+# a painting), 00010002 Al Bhed subtitles translated, 00010008 the HUD of a battle is at the sides of the screen, 0001000A the picture is wide. The three of the
+# picture's shape are 1 in 16:9 and 2 in 16:10, where the picture goes on for 51 points at each side and not 85, and the camera takes in 39/35 and not 26/21 (not 6/5 and 4/3: the console's TV gave
+# the 416 lines of the picture the height of 448, and with those the people were 7 % too thin).
+# Each original word was checked in our ELF (the old instruction is the one in the note).
+001A5854 3C013F25 00010000 1   # camera horizontal scale 0.8 -> 0.6462: lui at,0x3F4C -> 0x3F25 (this one, the next and the two render fixes: the places of the PCSX2 community patch
+001A5854 3C013F37 00010000 2   #   16:10: 0.7179
+001A5858 34216A57 00010000 1   #   ori at,at,0xCCCD -> 0x6A57                                  "16:9 Widescreen Hack & Render Fix", PCSX2/pcsx2_patches, SCES-50490_A39517AB.pnach)
+001A5858 3421CB7D 00010000 2   #   16:10
+0011973C 3C014440 00010000 1   # render fix (what is drawn at the sides): 500.0 -> 768.0, lui at,0x43FA
+0011973C 3C01442D 00010000 2   #   16:10: 692.0
+00176124 3C01442B 00010000 1   # render fix: 512.0 -> 684.0, lui at,0x4400
+00176124 3C01441A 00010000 2   #   16:10: 616.0
+# Effects whose polygons the game cuts itself (path 3) are cut at the sides of the view before they are placed: x between -z and z, just beyond the 4:3 picture.
+# With 3/4 of x it is just beyond the wide one (seen in the entrance of the Spectral Keeper, whose light ended where the 4:3 picture does, 2026-12-27).
+002C1780 3C023F40 00010000 1   # the 1.0 of x, already written there by 002B57A8: swc1 f20,0x200(s5) -> lui v0,0x3F40
+002C1780 3C023F55 00010000 2   #   16:10: 0.832, just under 5/6
+002C1784 AEA20200 00010000 *   #   move a0,s0 (a0 still is) -> sw v0,0x200(s5)
+# Marks the game puts over figures in battle (damage, the hand that points at a target, a bar of HP, letters of a state): a point of the screen, in 1/16, to a point
+# of the HUD (001D8128). In 16:9 the camera is wider by 4/3 and the HUD is drawn 3/4 as wide around the middle (runtime/src/gs/gs.cpp wide_hud), so the point is taken
+# 4/3 as far from the middle: 256 + (x / 16 - 2048) * 4 / 3 = x / 12 - 2475 (2026-12-26). In 16:10 6/5: x * 3 / 40 - 2201.6 (4915 / 65536 for the 3 / 40).
+001D7FF8 2403000C 00010000 1   # addiu v0,a0,15 -> addiu v1,zero,12
+001D7FF8 24031333 00010000 2   #   16:10: addiu v1,zero,4915
+001D7FFC 0083001A 00010000 1   # slt v1,v1,a0 -> div a0,v1
+001D7FFC 00831018 00010000 2   #   16:10: mult v0,a0,v1
+001D8000 00001012 00010000 1   # movn v0,a0,v1 -> mflo v0
+001D8000 24427FFF 00010000 2   #   16:10: addiu v0,v0,32767
+001D8004 2442F655 00010000 1   # sra v0,v0,4 -> addiu v0,v0,-2475
+001D8004 00021403 00010000 2   #   16:10: sra v0,v0,16
+001D8008 00000000 00010000 1   # addiu v0,v0,-1792 -> nop
+001D8008 2442F766 00010000 2   #   16:10: addiu v0,v0,-2202
+# and what keeps those marks inside the picture: its sides are 85 points further out on the wide one
+001D81E8 28A2FFCF 00010000 1   # the leftmost place of a number, 36 -> -49: slti v0,a1
+001D81E8 28A2FFF1 00010000 2   #   16:10: -15
+001D81F4 2405FFCF 00010000 1   #   sw a0,0x70(sp) (the 36) -> addiu a1,zero,-49
+001D81F4 2405FFF1 00010000 2   #   16:10
+001D81F8 AFA50070 00010000 *   #   addiu a1,zero,36 -> sw a1,0x70(sp)
+001D81FC 24040231 00010000 1   # the rightmost, 476 -> 561: addiu a0,zero
+001D81FC 2404020F 00010000 2   #   16:10: 527
+001D8210 24050231 00010000 1   #   addiu a1,zero
+001D8210 2405020F 00010000 2   #   16:10
+001B6FF4 24420055 00010000 1   # a bar of HP in sight, 0..512 -> -85..597: lw v0,0x60(sp) (the value v0 still holds) -> addiu v0,v0,85
+001B6FF4 24420033 00010000 2   #   16:10: 51
+001B6FF8 2C4202AB 00010000 1   #   sltiu v0,v0,0x201 -> 683
+001B6FF8 2C420267 00010000 2   #   16:10: 615
+001D873C 24020078 00010000 1   # a digit in sight on the left (x + its width >= 0): lbu v0,12(s0) -> addiu v0,zero,120
+001D873C 24020056 00010000 2   #   16:10: 86
+001D8748 28E20256 00010000 1   #   and on the right, 512 -> 597: slti v0,a3 (after a branch: recomp/codegen.cpp delay)
+001D8748 28E20234 00010000 2   #   16:10: 564
+001D855C 24E30061 00010000 1   # a letter in sight: addiu v1,a3,12 -> 97
+001D855C 24E3003F 00010000 2   #   16:10: 63
+001D8560 2C6302B7 00010000 1   #   sltiu v1,v1,0x20D -> 0x2B7
+001D8560 2C630273 00010000 2   #   16:10: 0x273
+# The sphere grid (and the map of the airship, the same code): what counts as in sight goes from 64 points beyond the 4:3 picture to 64 beyond the wide one, on
+# each side. x 1728..2368 -> 1640..2464, the low halves of two pairs of floats (x, y); its picture is squeezed whole (gs.cpp wide_hud, a page).
+0025C1A4 3C0144CD 0001000A 1   # spheres: lui at,0x44D8
+0025C1A4 3C0144D1 0001000A 2   #   16:10: 1672
+0025C1B4 3C01451A 0001000A 1   #   lui at,0x4514
+0025C1B4 3C014518 0001000A 2   #   16:10: 2432
+0025C508 344244CD 0001000A 1   # paths, one end: ori v0,v0,0x44D8
+0025C508 344244D1 0001000A 2   #   16:10
+0025C51C 3442451A 0001000A 1   #   ori v0,v0,0x4514
+0025C51C 34424518 0001000A 2   #   16:10
+0025C564 344244CD 0001000A 1
+0025C564 344244D1 0001000A 2   #   16:10
+0025C578 3442451A 0001000A 1
+0025C578 34424518 0001000A 2   #   16:10
+0025C5C0 344244CD 0001000A 1
+0025C5C0 344244D1 0001000A 2   #   16:10
+0025C5D4 3442451A 0001000A 1
+0025C5D4 34424518 0001000A 2   #   16:10
+0025C61C 344244CD 0001000A 1
+0025C61C 344244D1 0001000A 2   #   16:10
+0025C630 3442451A 0001000A 1
+0025C630 34424518 0001000A 2   #   16:10
+0025EC9C 344244CD 0001000A 1   # the stones it lies on
+0025EC9C 344244D1 0001000A 2   #   16:10
+0025ECB0 3442451A 0001000A 1
+0025ECB0 34424518 0001000A 2   #   16:10
+0025FA30 344244CD 0001000A 1   # names
+0025FA30 344244D1 0001000A 2   #   16:10
+0025FA44 3442451A 0001000A 1
+0025FA44 34424518 0001000A 2   #   16:10
+# The HUD of a battle at the sides of the wide screen (rules.txt has the places the game reads from its own table; these are the ones inside instructions)
+0021827C 2406FFD3 00010008 1   # the text of the help bar, 40 -> -45: addiu a2,zero
+0021827C 2406FFF5 00010008 2   #   16:10: -11
+00216EC8 24060156 00010008 1   # the name of an attack in the middle of that bar, (512 - width) / 2 -> (342 - width) / 2: addiu a2,zero
+00216EC8 2406019A 00010008 2   #   16:10: 410
+00214A64 2405FFBF 00010008 1   # the window with what is known of an enemy, 20 -> -65: addiu a1,zero
+00214A64 2405FFE1 00010008 2   #   16:10: -31
+002108C0 2404FFAB 00010008 1   # the left edge of a window of commands, 0 (the side of the screen) -> -85: lh a0,0x68(s2) -> addiu a0,zero
+002108C0 2404FFCD 00010008 2   #   16:10: -51
+00211D0C 2404FFAB 00010008 1   #   the same for its lists
+00211D0C 2404FFCD 00010008 2   #   16:10
+00212B64 2404FFAB 00010008 1   #   and for those of two columns
+00212B64 2404FFCD 00010008 2   #   16:10
+0020F014 24180001 00010008 *   # every piece of a frame picture moves with it (rules.txt, frames), not only the ones marked for it: andi t8,t8,0x8000 -> addiu t8,zero,1
+002141C4 24C60065 00010008 1   # the band behind the row chosen in the switch window: as much wider as its left end moves (the next line), addiu a2,a2,0x10 -> 0x65
+002141C4 24C60043 00010008 2   #   16:10: 0x43
+002141C8 2404FFAB 00010008 1   # the band behind the row chosen in the switch window, from the side of the screen: move a0,zero -> addiu a0,zero,-85
+002141C8 2404FFCD 00010008 2   #   16:10
+001F1BE8 708020C8 00010008 *   # a scissor that starts left of the 4:3 picture starts at 0: or a3,a0,a3 -> pmaxw a0,a0,zero
+001F1C00 00873825 00010008 *   #   addiu a0,v0,16 -> or a3,a0,a3
+001F1C08 24440010 00010008 *   #   sw a0,0x32C0(t0) (written again five instructions later) -> addiu a0,v0,16
+# Al Bhed subtitles translated (the launcher's option; host flag 1: the halfword at 00010002, PS2_HOST_FLAG1). The function at 002021F8
+# turns each letter of Al Bhed text into the cipher unless the bit of its primer is set in the word at 0031D1E0 (the save's primers);
+# reading that word as all ones keeps every letter, shown in the colour of letters already learned (return 2), as with all 26 primers.
+# Only these reads change: the save, the primer count and the Al Bhed Sphere's sync (0014B1BC) read the real word.
+00202130 2402FFFF 00010002 1   # lw v0,-0x2E20(v1) -> addiu v0,zero,-1 (letters of the first table half)
+002021A8 2402FFFF 00010002 1   # the same, the second half (lui v1,0x32 just before; checked on 18/12)
+00202204 00001025 00010002 1   # xor v0,v0,v1 (all 26 found?) -> or v0,zero,zero: yes
+# A new game in English (the launcher's option; host flag 3: the halfword at 00010006, PS2_HOST_FLAG3). This disc starts every new game in Japanese and lets the player change the text in Config. The function that fills in the
+# save of a new game sets the language with 001BD278: 0 Japanese, 1 English.
+001BCA1C 24040001 00010006 1   # daddu a0,zero,zero -> addiu a0,zero,1
+# Where the game has a room's file in memory and is about to start its script (s4: the file). The runtime looks there for the mistakes of this edition it knows (assets/international/fixes.txt, runtime/src/system.cpp fixes).
+0014E9F8 hook
+# Where the game looks a spoken line up, and where it asks on which sector a file begins: the runtime can answer there with the lines of another disc (assets/voices/voices.txt, runtime/src/voices.cpp).
+002D6E8C hook
+002D6F70 hook
+00163160 hook
+00253780 hook
