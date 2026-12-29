@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 
-from build import DEFAULT, ENGINE, ROOT, build, bundle_id, check_device_cache, check_version
+from build import DEFAULT, ENGINE, ROOT, build, bundle_id, check_device_cache, check_translation, check_version
 
 
 def capture(*args):
@@ -168,6 +168,7 @@ def main():
     project = work / "ios-app/FFXRecomp.xcodeproj"
     if not (project / "project.pbxproj").is_file():
         p.error("Generate the iOS project first with ios/build.py.")
+    check_translation(work)
     bundle = bundle_id(work, None, signing=True)
     check_device_cache(work, ENGINE, signing=True)
     problems = []

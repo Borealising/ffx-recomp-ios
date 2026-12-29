@@ -4,6 +4,7 @@
 #ifdef FFX_SPATIAL_TEST
 #import "../MetalFX.hpp"
 #include "gs/gpu/spatial.hpp"
+#include "gs/gpu/spatial_text.hpp"
 #include <atomic>
 #include <chrono>
 #include <thread>

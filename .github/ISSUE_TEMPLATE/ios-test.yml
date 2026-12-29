@@ -12,7 +12,7 @@ body:
     id: version
     attributes:
       label: Fork version or short commit
-      placeholder: "0.0.3"
+      placeholder: "0.0.4"
     validations:
       required: true
   - type: dropdown
@@ -57,9 +57,9 @@ body:
   - type: input
     id: graphics
     attributes:
-      label: Internal resolution, upscaler, text style and orientation
+      label: Internal resolution, camera view, upscaler, text style and orientation
       description: You can use Pause → Controls & Display → Review Test Details. Include the orientation and whether the problem also happens at 1×.
-      placeholder: "Auto at 3×, MetalFX Spatial, Smooth edges on, HD Slim, landscape"
+      placeholder: "2×, 16:10, vertical expansion on, MetalFX Spatial, HD Slim, native text on, landscape"
   - type: textarea
     id: result
     attributes:

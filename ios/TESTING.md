@@ -1,6 +1,6 @@
 # Testing FFX Recomp on iPad
 
-[Build the 0.0.3 preview](README.md) with your own supported disc and signing identity. Start with disposable progress. Before any update, close the app and copy the entire **Files → On My iPad → FFX Recomp → Saves** folder somewhere safe. Restore it only while the app is fully closed. Keep the same team, work directory and bundle identifier for an in-place update.
+[Build the 0.0.4 preview](README.md) with your own supported disc and signing identity. Start with disposable progress. Before any update, close the app and copy the entire **Files → On My iPad → FFX Recomp → Saves** folder somewhere safe. Restore it only while the app is fully closed. Keep the same team, work directory and bundle identifier for an in-place update. Upgrading from an earlier version requires one full build with your original disc.
 
 ## First session
 
@@ -23,6 +23,33 @@ If the app warns that the card or its backup could not be written, preserve your
 - Rotate the iPad while playing and while paused. Resize the window. Try larger text, Reduce Motion and Reduce Transparency. Check the resolution selector, both save menus and the Resume button. iPadOS 26 and later use UIKit Liquid Glass when built with the corresponding SDK. Earlier releases use the compatible UIKit styles.
 - Change touch opacity, then connect and disconnect a gamepad or [hardware keyboard](README.md#keyboard-shortcuts). Check that a disconnected input releases its buttons. Try switching apps with a stick held. The game must stop while inactive and stay paused if you left the menu open.
 - Check headphones, speaker changes and interruptions at a comfortable volume. Note skips, speed changes and whether voices stay in sync. For a [0.1 performance test](ROADMAP.md), spend 30 minutes at each of 1× and 2× in comparable scenes. Record start and end performance, heat, battery changes and any deterioration.
+
+## Focused 0.0.4 checks
+
+Try **Camera view** at **4:3**, **16:10** and **16:9** from the same checkpoint. Look for new detail at the sides in a 3D location. Check turn order, targeting markers, menu alignment, movies and map transitions. Change views while paused and load a quick save made in another view. The camera choice should persist. Include both the selected ratio and the **Image** dimensions from Pause when reporting a problem.
+
+For each wide view, switch **Expand vertically (Beta)** on and off in the same stationary 3D scene. With it on, the left and right landmarks should stay visible and new scenery should appear above and below. Check round shapes for distortion, especially near the edges. The full-height image should preserve the positions of the 4:3 HUD elements. Check target markers against moving characters too. Note if any bars remain in 3D, during a movie or on a painted background.
+
+1. Select **2×**, **MetalFX Spatial** and **HD Slim** before Play. Turn on **Native text (Beta)**. Try the International New Game prompts or a text-heavy menu. Pause to check the session count under **Text style**. Some screens keep their original rendering.
+2. Compare the same words with the switch off and on. Look for doubled shadows, missing letters, letters in front of a cursor, or text left behind after a fade. Load a test save, change scales, and switch the upscaler to Bilinear and back. Check both the playing picture and the paused background.
+3. In the first battles, try attacks, spells and end-of-battle transitions. If an effect fails, record the action, the target, whether control returned and whether it also happens at 1× with Original text.
+4. Compare **Pause → Controls & Display** readings for the same scene. Let the game run for at least 12 seconds after a settings change. The frame-gap figure measures the renderer's timing. The screen may refresh more often. MetalFX GPU time measures the final scaling and presentation steps. The wait includes time waiting for a reused frame slot. Audio gaps measure missing source samples, so also describe what you heard.
+
+## 0.0.4 camera checks on an M2 iPad Pro
+
+These are short development runs on the International edition. Each used the same isolated checkpoint and input in the first battle, with **2×**, **MetalFX Spatial**, **HD Slim** and **Native text**. The original and standard wide runs were recorded before adding the separate vertical control. Each measurement covered 66 seconds after warmup. Game speed compares console time to elapsed wall time.
+
+| Camera | Image on a 2732 × 2048 display | Game speed | Presentations per second | Peak app memory |
+| --- | ---: | ---: | ---: | ---: |
+| 4:3 | 2730 × 2048 | 99.97% | 29.98 | 626 MiB |
+| 16:10 | 2732 × 1707 | 99.87% | 29.97 | 617 MiB |
+| 16:9 | 2732 × 1536 | 99.99% | 30.00 | 616 MiB |
+| 16:10 with expansion | 2730 × 2048 | 99.94% | 29.98 | 625 MiB |
+| 16:9 with expansion | 2730 × 2048 | 99.94% | 29.98 | 622 MiB |
+
+All five runs cleared the encounter at the same console frame. None recorded MetalFX failures or missing source audio. Each used native letters on 1,168 frames. The expanded runs kept the same wide horizontal lens and drew additional scenery above and below. A separate device check sampled those outer areas before drawing native text. The scene can still go dark during transitions. On Mac, a movie checkpoint kept its original 4:3 projection in all five modes.
+
+These results cover one encounter. They leave sustained thermal performance, later scenes, other devices and other editions open for testing.
 
 ## 0.0.3 measurements on an M2 iPad Pro
 
@@ -56,16 +83,33 @@ python3 ios/tests/metal.py --extended
 
 The first command checks the build and install helpers. The second adds synthetic input, render policy, audio timing, memory card, quick save and dispatch tests. The Metal suite uses synthetic geometry and the Mac graphics backend. It compares the iOS and desktop presentation shaders pixel by pixel for all nine built-in filter and smoothing combinations. It also checks the two disc-specific letter manifests, a missing sheet and a real offscreen MetalFX pass with synthetic colors, resize, fallback, paused redraw and stale frame checks. The extended run tests scales through 5×, including edge coverage, live changes, allocation limits, readback failures and shader recovery. It requires enough free unified memory. None of these checks require a game disc or an Apple account.
 
-To verify the precompiled effect entry points, build the Mac test target and run the native suite with the same image.
+The native suite also checks sprite selection, clipping and overlap, Metal compositing and the performance history. The offscreen MetalFX test checks that a one-pixel stroke stays one display pixel wide at 2×, 3× and 4×, and that reused textures do not retain old lettering.
+
+To check the loaded camera layout and the precompiled effect entry points, build the Mac test target and run the native suite with the same image.
 
 ```sh
 python3 ios/build.py --target mac "/path/to/your-own-disc.iso"
 ios/tests/check.sh "/path/to/your-own-disc.iso"
 ```
 
+The camera check reads the loaded disc program once. It also tests that changing any one of the 12 inspected instructions would disable expansion. A layout mismatch leaves the original and standard wide views available. The test never modifies the disc.
+
+The disc check reads the battle effect index independently of the translation scanner and verifies the [initial callback table](https://github.com/khasinski/final-fantasy-x-decomp/blob/feb2b4989b9ccd04b8f8478f1a3b35affce04255/docs/OVERLAY_ARCHITECTURE.md#one-host-two-frame-phases) against exact compiled entry points. The [published inventory](https://github.com/khasinski/final-fantasy-x-decomp/blob/feb2b4989b9ccd04b8f8478f1a3b35affce04255/docs/TARGETS.md#battle-effect-overlays) provides reference counts for International and European English. The other four supported European editions are checked against their own index. On International, 581 populated entries yield 560 distinct images. The rebuilt tables served all 7,609 nonempty callback references and 80,772 candidate function starts. Gameplay testing is still needed for callbacks that change during play and for visual correctness.
+
 A developer diagnostic launch with `FFX_TEST=1` runs from a separate card and quick-save folder in Caches, with the mixer silenced. This folder is disposable. A normal launch from the Home Screen uses the player’s files.
 
 - `FFX_TEST_SCALE=0` selects Auto. Values 1 to 5 select a fixed scale if offered on the device.
+- `FFX_TEST_ASPECT=0` uses 4:3. Use 1 for 16:10 or 2 for 16:9. The log separates the selection from the fitted image dimensions. Compare one camera setting per run.
+- `FFX_TEST_EXPAND=1` requests a 4:3 frame with more vertical scenery in either wide view. Omit it for letterboxing. Check `lensVerified` and `expandedSamples` in the summary. A verified disc can include scenes with no adjustable 3D camera.
 - `FFX_TEST_UPSCALER=5` selects MetalFX Spatial on supported hardware. Values 0 to 4 select Crisp, Nearest, Bilinear, Bicubic and Bicubic + Sharpen in that order.
 - `FFX_TEST_TEXT=2` selects HD Slim. Use 1 for HD or 0 for Original.
+- `FFX_TEST_NATIVE_TEXT=1` requests native lettering over MetalFX. Omit the variable to disable it. The diagnostic `textFrames` and `glyphs` counters advance only after successful presentation.
 - `FFX_TEST_SWITCH=1` changes resolution twice. `FFX_TEST_QUICK=1` creates and restores two test snapshots.
+
+To compare two runs, keep the same scene, input and time span. Capture one uninterrupted diagnostic launch per local log. Run the summary tool separately for each log.
+
+```sh
+python3 ios/tests/performance_report.py --skip 4 --seconds 30 < "/path/to/private-run.log"
+```
+
+This skips the first four seconds after the first active-play reading. The report ends at the first complete sample that spans at least 30 seconds. It includes numeric measurements and thermal categories. MetalFX and audio costs appear as `null` when no frames or audio requests were recorded. A fallback to the normal picture for overlapping letters is expected and does not count as a preparation failure. Keep the log private and review the summary before sharing.

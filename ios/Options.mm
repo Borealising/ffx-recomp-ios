@@ -2,6 +2,8 @@
 #import "Controls.h"
 #import "Session.h"
 
+#include <cmath>
+
 namespace {
 UIColor *accent() { return [UIColor colorWithRed:0.35 green:0.92 blue:0.84 alpha:1]; }
 UIColor *caption() {
@@ -90,11 +92,11 @@ static NSString *textName(NSInteger index) {
 
 @implementation FFXPictureView {
     FFXSession *_session;
-    UISegmentedControl *_scale;
-    UISwitch *_smooth;
+    UISegmentedControl *_scale, *_aspect;
+    UISwitch *_smooth, *_nativeText, *_expand;
     UIButton *_upscaler, *_text;
-    UIStackView *_upscalerRow, *_textRow;
-    UILabel *_hint, *_current, *_upscalerHint, *_upscalerStatus, *_textHint;
+    UIStackView *_upscalerRow, *_textRow, *_nativeRow, *_expandRow;
+    UILabel *_hint, *_current, *_aspectHint, *_upscalerHint, *_upscalerStatus, *_textHint;
 }
 
 - (instancetype)initWithSession:(FFXSession *)session {
@@ -125,6 +127,25 @@ static NSString *textName(NSInteger index) {
         [_scale addTarget:self action:@selector(selectScale) forControlEvents:UIControlEventValueChanged];
         _hint = line(@"", UIFontTextStyleFootnote, soft);
         _hint.accessibilityIdentifier = @"resolutionHint";
+
+        UILabel *framing = line(@"Camera view", UIFontTextStyleHeadline, UIColor.labelColor);
+        framing.accessibilityTraits = UIAccessibilityTraitHeader;
+        _aspect = [[UISegmentedControl alloc] initWithItems:@[FFXAspectName(FFXAspectOriginal),
+            FFXAspectName(FFXAspectWide10), FFXAspectName(FFXAspectWide9)]];
+        _aspect.accessibilityIdentifier = @"cameraAspect";
+        _aspect.accessibilityLabel = framing.text;
+        _aspect.accessibilityHint = @"Choose how much of the scene is visible at the sides.";
+        NSLayoutConstraint *framingHeight = [_aspect.heightAnchor constraintGreaterThanOrEqualToConstant:44];
+        framingHeight.priority = 999;
+        framingHeight.active = YES;
+        [_aspect addTarget:self action:@selector(selectAspect) forControlEvents:UIControlEventValueChanged];
+        _expand = [UISwitch new];
+        _expand.accessibilityIdentifier = @"expandView";
+        _expand.accessibilityHint = @"Draws more above and below a wide 3D scene in a 4:3 frame.";
+        [_expand addTarget:self action:@selector(selectExpansion) forControlEvents:UIControlEventValueChanged];
+        _expandRow = toggle(@"Expand vertically (Beta)", _expand);
+        _aspectHint = line(@"", UIFontTextStyleFootnote, soft);
+        _aspectHint.accessibilityIdentifier = @"aspectHint";
 
         UILabel *label = line(@"Upscaler", UIFontTextStyleBody, UIColor.labelColor);
         label.isAccessibilityElement = NO;
@@ -157,6 +178,11 @@ static NSString *textName(NSInteger index) {
         [self addArrangedSubview:_current];
         [self addArrangedSubview:_scale];
         [self addArrangedSubview:_hint];
+        [self addArrangedSubview:framing];
+        [self addArrangedSubview:_aspect];
+        [self addArrangedSubview:_expandRow];
+        [self setCustomSpacing:4 afterView:_expandRow];
+        [self addArrangedSubview:_aspectHint];
         [self addArrangedSubview:_upscalerRow];
         [self setCustomSpacing:4 afterView:_upscalerRow];
         [self addArrangedSubview:_upscalerHint];
@@ -178,6 +204,13 @@ static NSString *textName(NSInteger index) {
         _textRow.spacing = 10;
         [self addArrangedSubview:_textRow];
         [self setCustomSpacing:4 afterView:_textRow];
+        _nativeText = [UISwitch new];
+        _nativeText.accessibilityIdentifier = @"nativeText";
+        _nativeText.accessibilityHint = @"Draws supported HD letters at display resolution after MetalFX.";
+        [_nativeText addTarget:self action:@selector(selectNativeText) forControlEvents:UIControlEventValueChanged];
+        _nativeRow = toggle(@"Native text (Beta)", _nativeText);
+        [self addArrangedSubview:_nativeRow];
+        [self setCustomSpacing:4 afterView:_nativeRow];
         _textHint = line(@"", UIFontTextStyleFootnote, soft);
         [self addArrangedSubview:_textHint];
         [self refresh];
@@ -228,6 +261,35 @@ static NSString *textName(NSInteger index) {
     _smooth.accessibilityHint = _smooth.enabled ? @"Anti-aliasing softens stair steps on diagonal edges." : _upscalerHint.text;
 }
 
+- (void)selectAspect {
+    if (_aspect.selectedSegmentIndex == UISegmentedControlNoSegment) return;
+    _session.aspect = FFXAspect(_aspect.selectedSegmentIndex);
+    [self refreshAspect];
+}
+- (void)selectExpansion {
+    _session.expandView = _expand.on;
+    [self refreshAspect];
+}
+- (void)refreshAspect {
+    _aspect.enabled = _session.wideAvailable;
+    _aspect.selectedSegmentIndex = _session.aspect;
+    _expandRow.hidden = _session.aspect == FFXAspectOriginal;
+    _expand.enabled = _session.expansionAvailable;
+    _expand.on = !_expandRow.hidden && _expand.enabled && _session.expandView;
+    if (!_session.wideAvailable)
+        _aspectHint.text = @"Only the original view is available. The camera rules are missing.";
+    else if (_session.aspect == FFXAspectOriginal)
+        _aspectHint.text = @"Original framing. Select a wide view to see more at the sides and unlock vertical expansion.";
+    else if (!_expand.enabled)
+        _aspectHint.text = @"The camera layout could not be verified for this disc. Wide views keep their usual framing.";
+    else if (_expand.on)
+        _aspectHint.text = @"Draws more above and below in 3D to fill a 4:3 screen. Movies and painted scenes stay as drawn. Objects may pop in at the edges.";
+    else if (_session.aspect == FFXAspectWide10)
+        _aspectHint.text = @"A little wider in 3D. Turn on vertical expansion to fill the bars on a 4:3 screen with more scenery.";
+    else
+        _aspectHint.text = @"The widest 3D view. Turn on vertical expansion to fill the bars on a 4:3 screen with more scenery.";
+}
+
 - (void)selectScale {
     NSInteger index = _scale.selectedSegmentIndex;
     if (index == UISegmentedControlNoSegment) return;
@@ -235,15 +297,32 @@ static NSString *textName(NSInteger index) {
     [self refresh];
 }
 - (void)selectSmoothing { _session.smoothEdges = _smooth.on; }
+- (void)selectNativeText {
+    _session.nativeText = _nativeText.on;
+    [self refreshText];
+}
 - (void)refreshText {
     // Stock sessions allocate no glyph cache. Enable it before Play, then
     // switch between the loaded designs in Pause without a restart.
     _textRow.hidden = _session.ready && !_session.hdTextLoaded;
+    _nativeRow.hidden = _textRow.hidden || !_session.textStyle || _session.upscaler != FFXUpscalerMetalFX;
+    _nativeText.on = _session.nativeText;
+    _nativeText.enabled = _session.targetScale >= 2 && _session.targetScale <= 4;
     _textHint.hidden = !_session.textStyle;
     if (_session.targetScale < 2)
         _textHint.text = @"HD text appears at 2× or higher.";
     else if (_textRow.hidden)
         _textHint.text = @"Original text is active until the HD sheets are ready.";
+    else if (!_nativeRow.hidden && !_nativeText.enabled)
+        _textHint.text = @"Choose 2× to 4× to try native text with MetalFX.";
+    else if (!_nativeRow.hidden && _session.nativeText) {
+        NSString *hint = @"MetalFX scales the scene first. Supported letters draw at display resolution where possible.";
+        if (_session.ready && _session.nativeTextFrames)
+            hint = [hint stringByAppendingFormat:@" Used on %llu frames this session.", _session.nativeTextFrames];
+        _textHint.text = hint;
+    }
+    else if (!_nativeRow.hidden)
+        _textHint.text = @"Try native text for sharper letters. It uses extra memory.";
     else
         _textHint.text = @"Redraws supported letters and numbers at 2× or higher. Uses more memory.";
     if (_textRow.hidden) return;
@@ -264,10 +343,16 @@ static NSString *textName(NSInteger index) {
 }
 - (void)refresh {
     _scale.selectedSegmentIndex = [_session.renderScales indexOfObject:@(_session.renderScale)];
+    [self refreshAspect];
     [self refreshUpscaler];
     [self refreshText];
     _current.hidden = !_session.ready;
-    _current.text = _session.ready ? [NSString stringWithFormat:@"Scene  %@   ·   Display  %@", _session.pictureDescription, _session.outputDescription] : @"";
+    if (_session.ready) {
+        NSString *image = _session.viewportDescription;
+        _current.text = image ? [NSString stringWithFormat:@"Scene  %@\nImage  %@   ·   Display  %@",
+                                _session.pictureDescription, image, _session.outputDescription]
+                              : [NSString stringWithFormat:@"Scene  %@   ·   Display  %@", _session.pictureDescription, _session.outputDescription];
+    } else _current.text = @"";
     if (_session.recovered && !_session.ready && _session.renderScale == 1)
         _hint.text = @"The last start didn’t finish. Restored 1× for this launch.";
     else if (_session.renderScale == 0)
@@ -449,6 +534,85 @@ UIView *groupActions(UIStackView *actions) {
 #endif
     return actions;
 }
+
+// The game stops sampling in Pause. Both surfaces describe the same last
+// window of active play, including any time spent at the previous settings.
+bool measured(double value) { return std::isfinite(value) && value >= 0; }
+bool hasSample(FFXPerformanceSample *sample) {
+    return sample && measured(sample.seconds) && sample.seconds > 0 && measured(sample.speed) && measured(sample.hz);
+}
+
+NSString *windowLabel(FFXPerformanceSample *sample) {
+    return [NSString stringWithFormat:@"Last %.1f s of play", sample.seconds];
+}
+NSString *rates(FFXPerformanceSample *sample) {
+    return [NSString stringWithFormat:@"%.0f%% speed  ·  %.1f Hz", sample.speed, sample.hz];
+}
+NSString *thermalLoad(NSProcessInfoThermalState state) {
+    switch (state) {
+        case NSProcessInfoThermalStateNominal: return @"normal";
+        case NSProcessInfoThermalStateFair: return @"moderate";
+        case NSProcessInfoThermalStateSerious: return @"high";
+        case NSProcessInfoThermalStateCritical: return @"critical";
+        default: return nil;
+    }
+}
+
+NSArray<NSString *> *sampleDetails(FFXPerformanceSample *sample) {
+    NSMutableArray<NSString *> *rows = [NSMutableArray array];
+    auto row = [&](NSString *title, NSString *first, NSString *second) {
+        if (!first && !second) return;
+        NSString *value = first && second ? [NSString stringWithFormat:@"%@ · %@", first, second] : (first ?: second);
+        [rows addObject:title ? [NSString stringWithFormat:@"%@  %@", title, value] : value];
+    };
+    if (measured(sample.pacingMS))
+        [rows addObject:[NSString stringWithFormat:@"95%% of frame gaps were %.1f ms or less.", sample.pacingMS]];
+    row(@"MetalFX avg",
+        measured(sample.metalFXMS) ? [NSString stringWithFormat:@"%.2f ms GPU", sample.metalFXMS] : nil,
+        measured(sample.metalFXWaitMS) ? [NSString stringWithFormat:@"%.2f ms wait", sample.metalFXWaitMS] : nil);
+    row(@"Audio",
+        measured(sample.audioMS) ? [NSString stringWithFormat:@"%.0f ms queued", sample.audioMS] : nil,
+        measured(sample.audioGapMS) ? [NSString stringWithFormat:@"%.1f ms of gaps", sample.audioGapMS] : nil);
+    NSString *load = thermalLoad(sample.thermal);
+    row(nil, measured(sample.memoryMiB) ? [NSString stringWithFormat:@"App memory %.0f MiB", sample.memoryMiB] : nil,
+        load ? [NSString stringWithFormat:@"Thermal load %@", load] : nil);
+    return rows;
+}
+
+UIView *performanceReadout(FFXSession *session) {
+    FFXPerformanceSample *sample = session.performanceSample;
+    if (!hasSample(sample)) {
+        UILabel *pending = line(@"Play for a few seconds, then pause to see a reading.", UIFontTextStyleFootnote, caption());
+        pending.accessibilityIdentifier = @"performancePending";
+        return pending;
+    }
+    UIStackView *card = [UIStackView new];
+    card.accessibilityIdentifier = @"performanceSample";
+    card.axis = UILayoutConstraintAxisVertical;
+    card.spacing = 6;
+    card.layoutMarginsRelativeArrangement = YES;
+    card.directionalLayoutMargins = NSDirectionalEdgeInsetsMake(14, 16, 14, 16);
+    card.backgroundColor = UIColor.tertiarySystemFillColor;
+    card.layer.cornerCurve = kCACornerCurveContinuous;
+    card.layer.cornerRadius = 16;
+    UILabel *title = line(windowLabel(sample), UIFontTextStyleSubheadline, caption());
+    title.accessibilityTraits = UIAccessibilityTraitHeader;
+    [card addArrangedSubview:title];
+    UILabel *speed = line(rates(sample), UIFontTextStyleTitle3, accent());
+    speed.accessibilityIdentifier = @"performanceRates";
+    speed.accessibilityLabel = [NSString stringWithFormat:@"%.0f%% game speed, %.1f new frames per second", sample.speed, sample.hz];
+    [card addArrangedSubview:speed];
+    [card setCustomSpacing:10 afterView:speed];
+    for (NSString *detail in sampleDetails(sample))
+        [card addArrangedSubview:line(detail, UIFontTextStyleFootnote, UIColor.labelColor)];
+    NSString *advice = nil;
+    if (sample.thermal == NSProcessInfoThermalStateSerious || sample.thermal == NSProcessInfoThermalStateCritical)
+        advice = @"The device is hot. Pause to let it cool.";
+    else if (sample.seconds >= 3 && sample.speed < 94 && session.targetScale > 1)
+        advice = @"If play stays slow, try a lower internal resolution.";
+    if (advice) [card addArrangedSubview:line(advice, UIFontTextStyleFootnote, UIColor.systemYellowColor)];
+    return card;
+}
 }
 
 @interface FFXControlsPage : UIViewController
@@ -460,6 +624,8 @@ UIView *groupActions(UIStackView *actions) {
     UILabel *_percent;
     UISwitch *_showTouch;
     UIView *_touchRow;
+    UIStackView *_performance;
+    UIView *_readout;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -500,9 +666,14 @@ UIView *groupActions(UIStackView *actions) {
     stats.accessibilityIdentifier = @"showStats";
     stats.on = self.session.showStats;
     [stats addTarget:self action:@selector(statsChanged:) forControlEvents:UIControlEventValueChanged];
-    [stack addArrangedSubview:toggle(@"Show performance", stats)];
-    [stack addArrangedSubview:line(@"100% means normal game speed. Hz counts pictures sent to the display. At full speed, 30 Hz is common.",
-        UIFontTextStyleFootnote, caption())];
+    _performance = [[UIStackView alloc] initWithArrangedSubviews:@[
+        toggle(@"Show performance", stats),
+        line(@"100% is full speed. Hz counts new frames per second. Around 30 Hz is common.",
+             UIFontTextStyleFootnote, caption())]];
+    _performance.axis = UILayoutConstraintAxisVertical;
+    _performance.spacing = 8;
+    [stack addArrangedSubview:_performance];
+    [self refreshPerformance];
     [stack addArrangedSubview:action(@"Keyboard Shortcuts", @"keyboard", @"keyboardHelp", self, @selector(showKeyboard))];
     [stack addArrangedSubview:action(@"Review Test Details", @"doc.text.magnifyingglass", @"testDetails", self, @selector(showDetails))];
     [stack addArrangedSubview:line(@"Review a short text summary before copying it. Nothing is sent automatically.", UIFontTextStyleFootnote, caption())];
@@ -510,6 +681,14 @@ UIView *groupActions(UIStackView *actions) {
 - (void)refreshDevices {
     _showTouch.on = self.controls.touchEnabled;
     _touchRow.hidden = !self.controls.controllerConnected && !self.controls.keyboardConnected;
+}
+- (void)refreshPerformance {
+    [_readout removeFromSuperview];
+    _readout = nil;
+    if (self.session.showStats) {
+        _readout = performanceReadout(self.session);
+        [_performance addArrangedSubview:_readout];
+    }
 }
 - (void)showKeyboard {
     UIAlertController *help = [UIAlertController alertControllerWithTitle:@"Hardware Keyboard"
@@ -531,12 +710,34 @@ UIView *groupActions(UIStackView *actions) {
     NSString *mode = session.renderScale ? [NSString stringWithFormat:@"%ld×", (long)session.renderScale] : @"Auto";
     NSString *fallback = session.upscalerStatus;
     NSString *filter = fallback.length ? [NSString stringWithFormat:@"%@\n%@", session.upscalerName, fallback] : session.upscalerName;
+    if (session.upscaler == FFXUpscalerMetalFX && session.textStyle) {
+        const uint64_t frames = session.nativeTextFrames;
+        NSString *native = session.nativeText
+            ? [NSString stringWithFormat:@"Native text on · Used on %llu %@ this session", frames, frames == 1 ? @"frame" : @"frames"]
+            : @"Native text off";
+        filter = [filter stringByAppendingFormat:@"\n%@", native];
+    }
+    NSString *latest = session.performance ? [session.performance stringByAppendingString:@" (1 s)"]
+                                           : @"Play for a few seconds to measure speed.";
+    FFXPerformanceSample *sample = session.performanceSample;
+    NSMutableArray<NSString *> *details = [NSMutableArray array];
+    if (hasSample(sample)) {
+        [details addObject:[NSString stringWithFormat:@"%@  %@", windowLabel(sample), rates(sample)]];
+        [details addObjectsFromArray:sampleDetails(sample)];
+    }
+    NSString *display = session.outputDescription;
+    NSString *image = session.viewportDescription;
+    if (image) display = [display stringByAppendingFormat:@" · Image %@", image];
+    NSString *camera = FFXAspectName(session.aspect);
+    if (session.expandView && session.aspect != FFXAspectOriginal)
+        camera = [camera stringByAppendingString:session.expansionAvailable ? @" + vertical expansion" : @" (expansion unavailable)"];
     NSString *summary = [NSString stringWithFormat:
-        @"FFX Recomp %@ · %@ %ld.%ld\nScene %@\nDisplay %@\nLast sample %@\nSelected %@ · Smooth edges %@ · Text %@\nUpscaler %@\n%@",
+        @"FFX Recomp %@ · %@ %ld.%ld\nScene %@\nDisplay %@\nLast sample %@\nSelected %@ · Camera %@ · Smooth edges %@ · Text %@\nUpscaler %@\n%@%@",
         version, pad ? @"iPadOS" : @"iOS", (long)os.majorVersion, (long)os.minorVersion,
-        session.pictureDescription, session.outputDescription, session.performance ?: @"pending",
-        mode, session.smoothEdges ? @"on" : @"off", textName(session.textStyle), filter,
-        inputs.count ? [inputs componentsJoinedByString:@" · "] : @"No input connected"];
+        session.pictureDescription, display, latest,
+        mode, camera, session.smoothEdges ? @"on" : @"off", textName(session.textStyle), filter,
+        inputs.count ? [inputs componentsJoinedByString:@" · "] : @"No input connected",
+        details.count ? [@"\n" stringByAppendingString:[details componentsJoinedByString:@"\n"]] : @""];
     UIAlertController *preview = [UIAlertController alertControllerWithTitle:@"Test Details" message:summary preferredStyle:UIAlertControllerStyleAlert];
     [preview addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     [preview addAction:[UIAlertAction actionWithTitle:@"Copy" style:UIAlertActionStyleDefault handler:^(UIAlertAction *) {
@@ -554,7 +755,10 @@ UIView *groupActions(UIStackView *actions) {
     [self updateOpacityLabel:slider];
 }
 - (void)touchChanged:(UISwitch *)control { self.controls.touchEnabled = control.on; }
-- (void)statsChanged:(UISwitch *)control { self.session.showStats = control.on; }
+- (void)statsChanged:(UISwitch *)control {
+    self.session.showStats = control.on;
+    [self refreshPerformance];
+}
 - (void)hapticsChanged:(UISwitch *)control { self.controls.hapticsEnabled = control.on; }
 @end
 

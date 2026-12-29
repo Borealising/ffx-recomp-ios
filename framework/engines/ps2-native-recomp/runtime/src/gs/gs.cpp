@@ -9,6 +9,7 @@
 #include "gpu/gpu.hpp"
 #endif
 
+#include "ps2/aspect.hpp"
 #include "ps2/hitch.hpp"
 #include "ps2/memory.hpp"
 #include "ps2/os.hpp"
@@ -618,9 +619,11 @@ void write_pixel(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uin
     }
 }
 
+namespace { void init_wide_hud(); }
 void init() {
     static bool built = false;
     if (built) return;
+    init_wide_hud();
     build_tables();
     built = true;
 #ifdef PS2_GPU
@@ -852,13 +855,16 @@ namespace {
 struct WideHud {
     bool on = false;
     std::uint32_t lo = 0, hi = 0;
-    WideHud() {
+    void configure() {
         const char *tbp = std::getenv("PS2_WIDE_HUD_TBP");
         unsigned a = 0, b = 0;
         if (tbp && std::sscanf(tbp, "%x-%x", &a, &b) == 2 && a <= b) on = true, lo = a, hi = b;
     }
 };
-const WideHud g_wide_hud;
+WideHud g_wide_hud;
+// An embedded host sets the edition's HUD texture range during startup,
+// after global constructors. Parse it once before starting the workers.
+void init_wide_hud() { g_wide_hud.configure(); }
 // What is squeezed for the wide picture (ten: 16:10, not 16:9), and what is let out again
 constexpr std::int64_t squeezed(bool ten, std::int64_t v) { return ten ? v * 5 / 6 : v * 3 / 4; }
 constexpr std::int64_t squeezed_up(bool ten, std::int64_t v) { return ten ? (v * 5 + 5) / 6 : (v * 3 + 3) / 4; }   // (rounded up)
@@ -918,11 +924,17 @@ void wide_frame_end() {
     g_screen_2d.store(now, std::memory_order_relaxed);
 }
 
+// The CPU may already be preparing a later frame. The snapshot carried
+// by the present queue belongs to the drawing thread until the next one.
+DisplayRegs g_hud_display{};
+inline DisplayRegs hud_display() { return queue::active() ? g_hud_display : display_regs(); }
+
 // The middle of what the TV shows, in pixels of the frame buffer: the displayed rectangle (DISPLAY2 DW / MAGH from DISPFB2 DBX), or the
 // middle of the frame buffer's width when the display says nothing usable. (The load screen draws into a 640-wide buffer and shows its
 // left 512: squeezed around 320, its windows sat left of the middle, 2026-12-17.)
 std::int64_t shown_middle(std::int64_t fbw) {
-    const std::uint64_t disp = g_display[1], fb = g_dispfb[1];
+    const auto regs = hud_display();
+    const std::uint64_t disp = regs.display[1], fb = regs.dispfb[1];
     const std::int64_t magh = static_cast<std::int64_t>((disp >> 23) & 0xFu) + 1;
     const std::int64_t w = (static_cast<std::int64_t>((disp >> 32) & 0xFFFu) + 1) / magh, x = static_cast<std::int64_t>((fb >> 32) & 0x7FFu);
     if (w < 64 || x + w > fbw + 64) return fbw / 2;
@@ -930,7 +942,8 @@ std::int64_t shown_middle(std::int64_t fbw) {
 }
 // The width the TV shows (the same rectangle), else the frame buffer's
 std::int64_t shown_width(std::int64_t fbw) {
-    const std::uint64_t disp = g_display[1], fb = g_dispfb[1];
+    const auto regs = hud_display();
+    const std::uint64_t disp = regs.display[1], fb = regs.dispfb[1];
     const std::int64_t magh = static_cast<std::int64_t>((disp >> 23) & 0xFu) + 1;
     const std::int64_t w = (static_cast<std::int64_t>((disp >> 32) & 0xFFFu) + 1) / magh, x = static_cast<std::int64_t>((fb >> 32) & 0x7FFu);
     return w < 64 || x + w > fbw + 64 ? fbw : std::min(w, fbw);
@@ -938,9 +951,10 @@ std::int64_t shown_width(std::int64_t fbw) {
 
 // The middle of the lines the TV shows, in lines of the frame buffer (0: the display says nothing usable)
 std::int64_t shown_middle_line() {
-    const std::uint64_t disp = g_display[1], fb = g_dispfb[1];
+    const auto regs = hud_display();
+    const std::uint64_t disp = regs.display[1], fb = regs.dispfb[1];
     std::int64_t h = (static_cast<std::int64_t>((disp >> 44) & 0x7FFu) + 1) / (static_cast<std::int64_t>((disp >> 27) & 3u) + 1);
-    if ((g_smode2 & 3u) == 3u) h /= 2;   // interlaced, each field with every line of the frame buffer
+    if ((regs.smode2 & 3u) == 3u) h /= 2;   // interlaced, each field with every line of the frame buffer
     return h < 64 ? 0 : static_cast<std::int64_t>((fb >> 43) & 0x7FFu) + h / 2;
 }
 
@@ -951,6 +965,9 @@ void scene_starts(std::uint32_t bits) { g_scene = bits, ++g_group_clock; }
 // For each frame buffer, whether the picture in it was made for 4:3: a room that is a painting, or a film, which the processor uploads into the picture. It goes with
 // the picture to the screen (gpu.hpp DisplaySource), which can be from before the room changed or the film ended. Drawing thread only.
 std::array<bool, 512> g_flat_of{};
+// Double-buffered scenes can display a picture drawn several ticks ago.
+// Use the camera that drew the buffer, including after a live change.
+std::array<aspect::Mode, 512> g_aspect_of{};
 std::array<std::uint64_t, 512> g_film_at{};   // the vblank of the last piece of a film
 std::uint32_t g_shown_fb[2] = {~0u, ~0u};     // the buffers that were on the screen last
 [[maybe_unused]] void wide_upload(const State &s) {
@@ -1013,10 +1030,11 @@ bool g_smooth = false;                 // it is a copy of a picture, drawn large
 
 // The shape's vertices squeezed into `out` (true), or false to draw them as they are.
 [[gnu::noinline]] bool wide_hud(const State &s, int needed, Vertex *out) {
-    // 16:9 only (stretch is the console's own picture, stretched); with bars on 2D screens those are shown in 4:3, as they are
-    if (!ps2::g_options.widescreen || ps2::g_options.stretch) return false;
-    if (ps2::g_options.wide_bars && (g_screen_2d.load(std::memory_order_relaxed) || (g_scene & 1u))) return false;
-    const bool ten = ps2::g_options.wide_10;
+    // Store the same 2D decision for both the HUD and eventual presentation.
+    const auto selected = aspect::decode(g_scene);
+    const auto shape = aspect::resolve(selected, ps2::g_options.widescreen, ps2::g_options.wide_10);
+    if (ps2::g_options.stretch || (selected == aspect::Mode::host && !aspect::wideHUD(shape))) return false;
+    const bool ten = shape == aspect::Mode::wide10;
     const std::uint64_t pm = (s.prmodecont & 1u) ? s.prim : s.prmode;
     const Context &c = s.ctx[(pm >> 9) & 1u];
     const std::uint32_t fbp = static_cast<std::uint32_t>(c.frame) & 0x1FFu;
@@ -1025,7 +1043,10 @@ bool g_smooth = false;                 // it is a copy of a picture, drawn large
     if (marked != g_group_clock || marked_fb != fbp) {   // the picture in this buffer is drawn as this scene is (not a film with something on it)
         marked = g_group_clock, marked_fb = fbp;
         if (g_group_clock - g_film_at[fbp] > 8) g_flat_of[fbp] = g_scene & 1u;
+        g_aspect_of[fbp] = aspect::forBuffer(selected, ps2::g_options.wide_bars, g_scene & 1u, g_scene & 2u, g_is_2d);
     }
+    if (!aspect::wideHUD(shape) || g_aspect_of[fbp] == aspect::Mode::original ||
+        (selected == aspect::Mode::host && ps2::g_options.wide_bars && (g_is_2d || (g_scene & 1u)))) return false;
     wide_hud_log(s, needed, pm, c);
     g_page_wide = g_smooth = false;
     if (g_draw_path == 1) return false;                                                // from VU1: put there by the game's camera
@@ -1307,7 +1328,7 @@ bool g_smooth = false;                 // it is a copy of a picture, drawn large
     const std::int64_t x0 = static_cast<std::int64_t>(c.scissor & 0x7FFu), x1 = static_cast<std::int64_t>((c.scissor >> 16) & 0x7FFu);
     const std::int64_t line = !ps2::g_options.wide_bars && g_flat_of[static_cast<std::uint32_t>(c.frame) & 0x1FFu] ? shown_middle_line() : 0, half = shown_width(fbw) / 2;
     std::int64_t y0 = static_cast<std::int64_t>((c.scissor >> 32) & 0x7FFu), y1 = static_cast<std::int64_t>((c.scissor >> 48) & 0x7FFu);
-    const bool ten = ps2::g_options.wide_10;
+    const bool ten = aspect::resolve(aspect::decode(g_scene), ps2::g_options.widescreen, ps2::g_options.wide_10) == aspect::Mode::wide10;
     const bool all_l = x0 <= std::max<std::int64_t>(0, mid - half), all_r = x1 >= std::min(fbw, mid + half) - 1, all_y = !line || (y0 <= 0 && y1 >= line * 2 - 1);
     if (all_l && all_r && all_y) return nullptr;
     const auto narrow = [&](std::int64_t v) { return g_page_wide ? lowered(ten, v) : squeezed(ten, v); };
@@ -1346,8 +1367,14 @@ void wide_fill(std::uint32_t depth) { g_fill_depth.store(depth, std::memory_orde
 void wide_gather(std::uint32_t picture, const int (&from)[2], const int (&to)[2]) {   // (before the first picture is drawn)
     if (g_gather_count < 4) g_gathers[g_gather_count++] = {picture, {from[0], from[1]}, {to[0], to[1]}};
 }
+aspect::Mode frame_aspect(std::uint32_t fbp) {
+    const auto mode = g_aspect_of[fbp & 511u];
+    return mode == aspect::Mode::host ? aspect::decode(g_scene) : mode;
+}
 void set_wide_scene(bool flat, bool page, bool spread, bool painting, int whole, bool map, int band) {
-    g_scene_next.store((flat ? 1u : 0u) | (page ? 2u : 0u) | (spread ? 4u : 0u) | (painting ? 8u : 0u) | (map ? 32u : 0u) | (whole >= 0 ? 16u | static_cast<std::uint32_t>(whole) << 8 | static_cast<std::uint32_t>(band & 15) << 16 : 0u), std::memory_order_relaxed);
+    const auto flags = (flat ? 1u : 0u) | (page ? 2u : 0u) | (spread ? 4u : 0u) | (painting ? 8u : 0u) | (map ? 32u : 0u);
+    const auto panel = whole >= 0 ? 16u | static_cast<std::uint32_t>(whole) << 8 | static_cast<std::uint32_t>(band & 15) << 16 : 0u;
+    g_scene_next.store(aspect::encode(aspect::latched) | flags | panel, std::memory_order_relaxed);
 }
 int wide_band(int top, int end, int left, int right, int low) {
     if (g_bands >= 15 || top < 0 || end <= top) return 0;
@@ -2498,6 +2525,7 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
             DisplayRegs regs;
             std::memcpy(&regs, payload, sizeof regs);
             g_present_frame = h.arg0;
+            g_hud_display = regs;
             on_present(regs);
             presented = true;
             break;
@@ -2638,6 +2666,26 @@ std::string g_state_error;
 void render_state(ps2::state::Stream &s) {
     flush_and_wait();
     if (s.loading()) {
+        // UI preferences outlive quick loads. Discard the scene and buffer
+        // classifications from the abandoned timeline, never the request.
+        if (aspect::request.load(std::memory_order_relaxed) != aspect::Mode::host) {
+            scene_starts(g_scene_next.load(std::memory_order_relaxed));
+            g_pane_count = 0;
+            g_pane_fb = ~0u;
+            g_corner = {};
+            std::fill_n(g_bars, 8, Group{});
+            // A restored movie can present an existing buffer before the
+            // first draw or video upload. Preserve the whole image until
+            // each buffer has been drawn with a known camera again.
+            g_aspect_of.fill(ps2::g_options.wide_bars ? aspect::Mode::original : aspect::Mode::host);
+            g_flat_of.fill(false);
+            g_film_at.fill(0);
+            g_shown_fb[0] = g_shown_fb[1] = ~0u;
+            g_is_2d = false;
+            g_screen_2d.store(false, std::memory_order_relaxed);
+            g_frames_2d = g_frames_3d = g_path1_shapes = 0;
+            std::fill_n(g_path_shapes, 4, 0);
+        }
         // What was read back from the picture memory of the program that has run on is not the picture memory that is loaded now: the
         // copies kept to answer the next read (and the ranges that are read a frame late) start again, as in a program that was
         // started to load the state.
@@ -2661,6 +2709,7 @@ void render_state(ps2::state::Stream &s) {
     s.pod(g_syncv);
     s.pod(g_dispfb);
     s.pod(g_display);
+    if (s.loading()) g_hud_display = display_regs();
     s.pod(g_extbuf);
     s.pod(g_extdata);
     s.pod(g_extwrite);

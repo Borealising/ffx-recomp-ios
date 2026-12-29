@@ -17,6 +17,7 @@ set(PS2_GENERATED "" CACHE PATH "Folder with the C++ generated for a game")
 set(PS2_RUNTIME_LIB "" CACHE FILEPATH "libps2runtime.a built earlier from this source tree (scripts/runtime.sh); a game links it instead of compiling the runtime again")
 
 option(PS2_AOT_ONLY "Build the runtime without a process launcher or dynamic compiler" ${IOS})
+option(PS2_SEPARATE_MARKERS "Translated projected markers read their own host flag" OFF)
 option(PS2_EFFECT_TOOL "Build the disc effects translator on the development computer" OFF)
 set(PS2_EFFECTS "" CACHE PATH "Folder with statically translated disc effects")
 if(IOS AND NOT PS2_AOT_ONLY)
@@ -119,6 +120,9 @@ else()
         runtime/src/iop/romdir.cpp
         runtime/src/iop/cdvdfsv.cpp)
     target_compile_options(ps2runtime PRIVATE -Wall -Wextra)
+    if(PS2_SEPARATE_MARKERS)
+        set_property(SOURCE runtime/src/system.cpp APPEND PROPERTY COMPILE_DEFINITIONS PS2_SEPARATE_MARKERS)
+    endif()
     if(NOT EMSCRIPTEN)
         # (twin) The second sound side (runtime/src/twin.cpp): the IOP's sources once more, with every name of the engine in ps2b instead of ps2
         add_library(ps2twin OBJECT

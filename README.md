@@ -1,19 +1,26 @@
 # FFX Recomp
 
-**iOS and iPadOS · 0.0.3 · Community test preview**
+**iOS and iPadOS · 0.0.4 · Development preview**
 
 This fork of [Squall1904/ffx-recomp](https://github.com/Squall1904/ffx-recomp) brings FFX Recomp to iPad.
 Build a personal copy on an Apple silicon Mac from your own supported PS2 disc. The app runs on the
 device using Metal, with touch controls and support for extended gamepads.
 
-**[Build and install](ios/README.md)** · [What to test](ios/TESTING.md) · [Report a result](https://github.com/Borealising/ffx-recomp-ios/issues/new?template=ios-test.yml) · [0.1 milestone](https://github.com/Borealising/ffx-recomp-ios/milestone/1)
+**[Build and install](ios/README.md)** · [What to test](ios/TESTING.md) · [Report a result](https://github.com/Borealising/ffx-recomp-ios/issues/new?template=ios-test.yml) · [Build goals through 0.1](ios/ROADMAP.md#build-goals)
 
 ### Before you try it
 
 - **Source only.** You need Xcode, an iPad running iPadOS 17 or later and your own European or Japanese International PS2 ISO. Keep your app, disc, generated code and saves private. There is no public IPA.
-- **Early hardware testing.** The International edition reached the opening dock on an iPad Pro at 2× and 3×. The same device loaded a copy of an earlier build’s quick save from the launch screen. A full playthrough, European editions and physical iPhones still need testing.
+- **Early hardware testing.** An M2 iPad Pro cleared the first International battle from an isolated checkpoint in all five camera configurations at 2×. See the [measurements](ios/TESTING.md#004-camera-checks-on-an-m2-ipad-pro). A full playthrough, European editions and physical iPhones still need testing.
 - **Protect your progress.** Start with a test save. Back up the Saves folder in Files before changing builds. Deleting the app removes its local files.
-- **Picture quality.** Start with **Auto** under **Internal resolution** on the start screen or in Pause. The **Upscaler** menu offers Crisp, Nearest, Bilinear, Bicubic, Bicubic + Sharpen and MetalFX Spatial on supported devices. **Text style** offers optional HD lettering. Output uses the display’s full pixel density and keeps the game’s 4:3 framing. [Picture settings](ios/README.md#picture-settings) explain the fixed scales up to 5×, filters and tradeoffs.
+- **Updating from 0.0.3 or earlier.** [Rebuild once with the same ISO](ios/README.md#update-a-previous-ipad-build) for the battle effects and camera changes. Keep the app installed and reuse your work directory and signing identity.
+- **Picture quality.** Start with **Auto** under **Internal resolution** on the start screen or in Pause. The **Upscaler** menu offers Crisp, Nearest, Bilinear, Bicubic, Bicubic + Sharpen and MetalFX Spatial on supported devices. **Text style** offers optional HD lettering. Output uses the display’s full pixel density. [Picture settings](ios/README.md#picture-settings) explain the fixed scales up to 5×, filters and tradeoffs.
+
+### What to try in 0.0.4
+
+**Camera view** starts at **4:3**. Select **16:10** or **16:9** for more scenery at the sides. On a 4:3 iPad, turn on [**Expand vertically (Beta)**](ios/README.md#camera-view) to fill the space above and below with more of the 3D scene. Movies and painted backgrounds keep their original framing.
+
+Choose **MetalFX Spatial** and **HD** or **HD Slim** at 2× or 3×. Turn on **Native text (Beta)** to draw supported letters at display resolution after upscaling. Compare the same menu with it off. **Pause → Controls & Display** shows recent speed, frame pacing, audio gaps and memory use.
 
 ### Credits and permissions
 
@@ -21,6 +28,7 @@ Based on [FFX Recomp 1.0.14](https://github.com/Squall1904/ffx-recomp/tree/f51f1
 and the [ps2-native-recomp engine](https://github.com/exoteric33/ps2-native-recomp) by Samir Nuri and exoteric33.
 The iOS port also uses the input timing change from [upstream 1.0.15](https://github.com/Squall1904/ffx-recomp/commit/248e4feac46218e59939d82d1c10a260c11ec2f3).
 The optional HD text uses the upstream [redrawn letters and numbers](games/SCES-50490/assets/letters/letters.LICENSE.txt) under the SIL Open Font License.
+The independent battle effect check uses the [FFX decompilation project's public inventory](https://github.com/khasinski/final-fantasy-x-decomp/blob/feb2b4989b9ccd04b8f8478f1a3b35affce04255/docs/TARGETS.md#battle-effect-overlays) as a reference. The checker reads the player's own disc locally.
 The iOS preview has its own version number. Report mobile issues in **this fork**.
 
 The [upstream license](LICENSE) permits GitHub forks and personal, non-commercial builds with your own copy of the game.

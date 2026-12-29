@@ -23,6 +23,14 @@ compile=(xcrun clang++ -std=c++20 -O2 -ffp-contract=off -I"$engine/host" -I"$eng
 echo "Touch and controller input passed"
 "${compile[@]}" -fsyntax-only ios/tests/picture.cpp
 echo "Render limits and filter combinations passed"
+"${compile[@]}" ios/tests/performance.cpp -o "$tests/check-performance"
+"$tests/check-performance"
+"${compile[@]}" ios/tests/effect_inventory.cpp -o "$tests/check-effect-inventory"
+"$tests/check-effect-inventory"
+"${compile[@]}" -I"$engine/runtime/src" ios/tests/spatial_glyphs.cpp -o "$tests/check-glyphs"
+"$tests/check-glyphs"
+"${compile[@]}" -I"$engine/runtime/src" -fobjc-arc -fno-modules ios/tests/native_text.mm -framework Foundation -framework Metal -o "$tests/check-native-text"
+"$tests/check-native-text"
 "${compile[@]}" -DPS2_AOT_ONLY -I"$engine/runtime/src" "$engine/runtime/src/gs/queue.cpp" ios/tests/queue.cpp -o "$tests/check-queue"
 "$tests/check-queue"
 "${compile[@]}" "$engine/host/stretch.cpp" "$engine/tests/stretch_test.cpp" -o "$tests/check-stretch"
@@ -37,7 +45,8 @@ targets=(ps2icachetest ps2dispatchmoduletest ps2savetest ps2savenamestest ps2pac
 cmake --build "$tests" --target "${targets[@]}" --parallel 4
 "${compile[@]}" ios/tests/static_dispatch.cpp "$tests/libps2runtime.a" -o "$tests/check-dispatch"
 "${compile[@]}" -I"$engine/runtime/src" ios/tests/quick_choice.cpp "$tests/libps2runtime.a" -o "$tests/check-quick-choice"
-for program in "${targets[@]}" check-dispatch check-quick-choice; do
+"${compile[@]}" -I"$engine/runtime/src" ios/tests/aspect.cpp "$tests/libps2runtime.a" -o "$tests/check-aspect"
+for program in "${targets[@]}" check-dispatch check-quick-choice check-aspect; do
     (cd "$tests" && "./$program" > "$program.log" 2>&1) || { echo "Failed. See $tests/$program.log"; exit 1; }
     echo "$program passed"
 done
@@ -46,7 +55,8 @@ if [[ $# == 1 ]]; then
 from pathlib import Path
 import json,sys
 sys.path.insert(0,"ios")
-from build import sha256
+from build import check_translation,sha256
+check_translation(Path(sys.argv[2]).parent)
 if sha256(Path(sys.argv[1])) != json.loads(Path(sys.argv[2]).read_text())['sha256']:
     sys.exit("Use the original disc for this build.")
 PY
