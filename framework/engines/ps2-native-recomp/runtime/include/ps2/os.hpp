@@ -14,6 +14,9 @@
 #ifdef _WIN32
 #include <io.h>
 #elif !defined(__EMSCRIPTEN__)
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -95,7 +98,21 @@ private:
 // PS2_TEST_CUT_BEFORE_RENAME=1 ends the program right before the rename, as a crash there would (tests/save_files.cpp).
 inline bool replace_file(const std::string &target, const void *data, std::size_t size, std::string *why = nullptr) {
     const std::string temp = target + ".tmp";
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
     std::FILE *f = open(temp, "wb");
+#else
+    // Files can restore leftover entries beside a save. Never truncate a
+    // symlink or hard link to the live card when recovering from a cut write.
+    constexpr int flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW;
+    int fd = ::open(temp.c_str(), flags, 0600);
+    if (fd < 0 && errno == EEXIST) {
+        struct stat info{};
+        if (::lstat(temp.c_str(), &info) == 0 && S_ISREG(info.st_mode) && info.st_nlink == 1 && ::unlink(temp.c_str()) == 0)
+            fd = ::open(temp.c_str(), flags, 0600);
+    }
+    std::FILE *f = fd < 0 ? nullptr : ::fdopen(fd, "wb");
+    if (!f && fd >= 0) ::close(fd);
+#endif
     if (!f) {
         if (why) *why = "cannot create " + temp;
         return false;

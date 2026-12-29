@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 
-from build import DEFAULT, ROOT
+from build import DEFAULT, ENGINE, ROOT, build, bundle_id, check_device_cache, check_version
 
 
 def capture(*args):
@@ -115,6 +115,7 @@ def signing_team(work, project, supplied):
 
 def check_profile(app, team, bundle, udid):
     info = plistlib.loads((app / "Info.plist").read_bytes())
+    check_version(info)
     if info.get("CFBundleIdentifier") != bundle or 2 not in info.get("UIDeviceFamily", []):
         raise ValueError("The signed app does not match this iPad project.")
     capture("codesign", "--verify", "--strict", app)
@@ -165,11 +166,10 @@ def main():
     if ROOT == work or ROOT in work.parents:
         p.error("Choose the existing private build folder outside the source tree.")
     project = work / "ios-app/FFXRecomp.xcodeproj"
-    if not (project / "project.pbxproj").is_file() or not (work / "bundle-id.txt").is_file():
+    if not (project / "project.pbxproj").is_file():
         p.error("Generate the iOS project first with ios/build.py.")
-    bundle = (work / "bundle-id.txt").read_text().strip()
-    if not re.fullmatch(r"[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+", bundle):
-        p.error("Missing or invalid development bundle identifier.")
+    bundle = bundle_id(work, None, signing=True)
+    check_device_cache(work, ENGINE, signing=True)
     problems = []
     try:
         team = signing_team(work, project, args.team)
@@ -186,14 +186,20 @@ def main():
             print("The iPad is connected with Developer Mode enabled.")
     except ValueError as exc:
         problems.append(str(exc))
-    for name in ("libps2runtime.a", "libps2effects.a", "libps2game.a"):
-        if not (work / "ios-check" / name).is_file():
-            problems.append("Finish the device library build before installing.")
-            break
+    libraries = ("ios-check/libps2runtime.a", "ios-check/libps2effects.a", "ios-check/libps2game.a",
+                 "wgpu-ios/lib/libwgpu_native.a")
+    if not all((work / name).is_file() for name in libraries):
+        problems.append("Finish the device library build with ios/build.py --app-only before installing.")
     if problems:
         raise ValueError("\n".join(problems))
     if args.check:
         return
+    # Xcode links prebuilt archives. Refresh changed engine sources and embedded
+    # shaders even on a same-version refresh, without translating the disc again.
+    try:
+        build(work / "ios-check", 2, "ffx_ios_libraries")
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ValueError("Could not refresh the device libraries. Run ios/build.py --app-only before signing.") from exc
     app = sign(work, project, device, team, bundle)
     if args.sign_only:
         return

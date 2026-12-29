@@ -68,6 +68,7 @@ struct Options {
     std::function<void(const std::string &name, const std::uint8_t *code, std::size_t size)> on_vu_program;
     std::string memcard_path;
     std::function<void()> on_memcard_saved;
+    std::function<void(bool replaced)> on_memcard_write_failed;
     std::string save_state_path;
     std::uint64_t save_state_frame = 0;
     // for the keys of a window run (F5, F8, F9; docs/play-keys.md)
@@ -171,8 +172,12 @@ double gpu_busy_ms();
 void browser_yield();
 std::uint64_t frames_run();
 std::uint64_t primitives_drawn();
-// pad 0 is the first controller port, pad 1 the second, which starts unplugged
-void set_pad_buttons(std::uint16_t pressed, int pad = 0);
+// Count actual pad samples, including ones where the buttons did not change.
+// Unlike the emulation frame, this counter never rewinds on a quick load.
+std::uint64_t pad_latch_count();
+// Pad 0 is the first controller port, pad 1 the second, which starts unplugged.
+// Returns the sample count at the write so a short tap can wait for the next sample.
+std::uint64_t set_pad_buttons(std::uint16_t pressed, int pad = 0);
 void set_pad_axis(int axis, std::uint8_t value, int pad = 0);
 void set_pad_pressure(int button, std::uint8_t value, int pad = 0);
 void set_pad_connected(int pad, bool connected);
@@ -215,6 +220,13 @@ std::string quick_newest_state();
 // (F8), 1 the one before it, ... (the quick menu's Quick load). The choice goes back to the newest after each load.
 std::vector<std::string> quick_state_names();
 void quick_load_pick(int back);
+// Enqueue the exact basename returned by quick_state_names(). If it disappears
+// before the load is served, the game stays where it is. Never pass a path.
+void quick_load_named(const std::string &name);
+// Pickers keep this opaque identity with the row. Empty means unavailable.
+// The two-argument load refuses a missing, edited or replaced selection.
+std::string quick_state_identity(const std::string &name);
+void quick_load_named(const std::string &name, const std::string &identity);
 // The small picture of that quick save (quick_state_names order: 0 = the newest), RGBA with red in the low byte; false when it has none.
 bool quick_state_thumb(int back, std::vector<std::uint32_t> &rgba, int &width, int &height);
 

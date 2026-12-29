@@ -1,6 +1,7 @@
 #include "gpu.hpp"
 #include "hwdraw.hpp"
 #include "overlay.hpp"
+#include "spatial.hpp"
 #include "setup.hpp"
 #include "tiles.hpp"
 #include "ps2/hitch.hpp"
@@ -34,6 +35,7 @@
 #include <mutex>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
@@ -101,6 +103,7 @@ constexpr std::uint32_t kDecodedOverrideWords = 28u << 20;  // the least overrid
 // 256 x 256 texture is 1 Mi words, and a scene of Final Fantasy X draws about 180 textures). The offsets stay under 2^28 words (gs.wgsl).
 std::uint32_t g_override_words = kDecodedOverrideWords;
 std::uint64_t g_max_binding_bytes = 0;  // the device's maxStorageBufferBindingSize
+std::uint64_t g_max_buffer_bytes = 0;   // the device's maxBufferSize
 constexpr std::uint32_t kDecodePrims = 64;
 constexpr double kWideTaps = 1 << 20;  // texture reads (pixels of the boxes x taps x samples) from which a small batch decodes too (plan_decodes)
 
@@ -154,7 +157,8 @@ struct Overlay {
     bool on = false;
 } g_overlay;
 std::uint32_t g_field = 0, g_last_width = 0, g_last_height = 0;
-std::uint32_t g_picture_epoch = 0;  // counts what changes the picture without the game drawing: the quick menu's panel, a loaded state, a new swap chain
+// A failed present on the submission thread can also invalidate a cached frame.
+std::atomic<std::uint32_t> g_picture_epoch{0};
 bool g_have_previous = false;
 // the largest inner resolution: 4x was the most before; 6x and 8x render more samples than a 4K screen has, and the reduction to the
 // window averages them (supersampling: steadier edges in motion)
@@ -6727,13 +6731,24 @@ std::unordered_map<std::uint64_t, LetterPicture> &g_name_pictures = *new std::un
 std::atomic<bool> g_letters_shown{os::env("PS2_HD_LETTERS") != "hide"};
 std::atomic<bool> g_letters_slim{os::env("PS2_HD_LETTERS") == "slim"};   // (PS2_HD_LETTERS=slim: as 1, in the other design)
 std::atomic<bool> g_letters_loaded{false};
+bool g_letters_only = false; // mobile editions have no texture packs to look up
 bool g_letters_slim_now = false;   // ... as this batch goes by it (flush_batch)
-void load_letters() {
-    g_letter_sheets.clear(), g_letter_known.clear(), g_letter_pictures.clear(), g_cell_sheets.clear();
-    g_names.clear(), g_name_sizes.clear(), g_name_known.clear(), g_name_pictures.clear();
-    override_forget_owner(4);
-    g_letters_loaded.store(false, std::memory_order_relaxed);
+void forget_letter_pictures() {
+    // The override slots hold pointers into these maps, including incomplete uploads.
     override_forget_owner(3);
+    override_forget_owner(4);
+    g_letter_pictures.clear();
+    g_name_pictures.clear();
+}
+void clear_letters() {
+    g_letters_only = false;
+    forget_letter_pictures();
+    g_letter_sheets.clear(), g_letter_known.clear(), g_cell_sheets.clear();
+    g_names.clear(), g_name_sizes.clear(), g_name_known.clear();
+    g_letters_loaded.store(false, std::memory_order_relaxed);
+}
+void load_letters(bool bundled = false) {
+    clear_letters();
     const std::string list = os::env("PS2_HD_LETTERS_FILE");
     if (list.empty() || g_scale < 2 || os::env("PS2_HD_LETTERS") == "0" || (g_tex_overrides_enabled && !g_pcsx_mode)) return;
     // (they come with any of the HD options: a game drawn as it was keeps its letters)
@@ -6753,6 +6768,8 @@ void load_letters() {
             continue;
         }
         if (kind == "name") {
+            // Map names are a separate 22.5 MiB atlas. Keep the game's map art on mobile.
+            if (bundled) continue;
             NamePicture p;
             std::uint32_t x = 0, y = 0;
             if (!(words >> p.tw >> p.th >> p.w >> p.h >> hash >> file >> x >> y) || !p.w || !p.h || p.w > p.tw || p.h > p.th || p.tw > 1024 || p.th > 1024) continue;
@@ -6832,13 +6849,20 @@ void load_letters() {
         if (slim && sheet.other < 0) continue;   // (one that only the other design has is of no use)
         g_letter_sheets.push_back(std::move(sheet));
     }
+    // Both bundled manifests have paired regular and slim text/number sheets, plus damage digits.
+    if (bundled && (!in.eof() || g_letter_sheets.size() != 4 || g_cell_sheets.size() != 1 ||
+                    std::any_of(g_letter_sheets.begin(), g_letter_sheets.end(), [](const LetterSheet &s) { return s.other < 0; }))) {
+        clear_letters();
+        return;
+    }
     if (g_letter_sheets.empty()) return;
     if (!g_pcsx_mode) {
-        g_pcsx_mode = true;
-        g_tex_overrides_enabled = true;
         if (g_state_vram_1x.size() < kMemorySize) g_state_vram_1x.assign(kMemorySize, 0);
         if (g_dump_clut.size() < kClutSlots) g_dump_clut.assign(kClutSlots, {});
+        g_pcsx_mode = true;
+        g_tex_overrides_enabled = true;
     }
+    g_letters_only = bundled;
     g_letters_loaded.store(true, std::memory_order_relaxed);
     std::fprintf(stderr, "[gpu] HD letters: %zu sheet%s of our own%s\n", g_letter_sheets.size(), g_letter_sheets.size() == 1 ? "" : "s", g_letters_shown.load(std::memory_order_relaxed) ? "" : ", not shown (keys.ini 'hd_letters')");
 }
@@ -7773,7 +7797,12 @@ void plan_decodes(std::uint32_t prims) {
     g_letters_slim_now = g_letters_slim.load(std::memory_order_relaxed);
     static std::vector<std::uint8_t> letter_setup;   // the set-ups that may read a sheet of letters of ours: 1 the first letter of each texel, 2 the second, 3 when a shape reads something that is not ours
     bool letters = false;
-    if (!g_letter_sheets.empty()) {
+#ifdef PS2_AOT_ONLY
+    const bool use_letters = g_scale >= 2 && g_letters_shown.load(std::memory_order_relaxed);
+#else
+    constexpr bool use_letters = true;
+#endif
+    if (use_letters && !g_letter_sheets.empty()) {
         letter_setup.assign(setups, 0);
         for (std::uint32_t i = 0; i < setups; ++i)
             if (const int plane = letter_plane(b.setups.data() + i * kSetupWords)) letter_setup[i] = static_cast<std::uint8_t>(plane), letters = true;
@@ -7788,7 +7817,7 @@ void plan_decodes(std::uint32_t prims) {
     struct CellUse { std::uint32_t sheet = 0; bool ours = false, other = false; };   // a set-up that may read cells of ours: which sheet, from 1 on; whether some shape does, and whether one reads something else of it
     static std::vector<CellUse> cell_setup;
     bool cells = false;
-    if (!g_cell_sheets.empty()) {
+    if (use_letters && !g_cell_sheets.empty()) {
         cell_setup.assign(setups, CellUse{});
         for (std::uint32_t i = 0; i < setups; ++i)
             if (const int k = cell_sheet(b.setups.data() + i * kSetupWords); k >= 0) cell_setup[i].sheet = static_cast<std::uint32_t>(k) + 1, cells = true;
@@ -7804,7 +7833,7 @@ void plan_decodes(std::uint32_t prims) {
         }
     }
     if (g_tex_dump_enabled || g_tex_overrides_enabled) {
-        const bool shown = g_letters_shown.load(std::memory_order_relaxed);
+        const bool shown = use_letters && g_letters_shown.load(std::memory_order_relaxed);
         const bool mods = (!g_mods_index.empty() && g_mods_shown.load(std::memory_order_relaxed)) || !g_mods_dump.empty();
         for (std::uint32_t i = 0; i < setups; ++i) {
             std::uint32_t *w = b.setups.data() + i * kSetupWords;
@@ -7827,6 +7856,10 @@ void plan_decodes(std::uint32_t prims) {
                 }
             if (shown && letters && (letter_setup[i] == 1 || letter_setup[i] == 2))
                 if (const std::uint32_t ov = resolve_letters(w, letter_setup[i] == 1); ov != 0xFFFFFFFFu) {
+                    if (g_letters_only) {
+                        static bool announced = false;
+                        if (!announced) std::fprintf(stderr, "[gpu] HD letters matched a supported text sheet\n"), announced = true;
+                    }
                     w[24] = ov;
                     if (g_letter_marks.empty()) g_letter_marks.assign(setups, 0), g_letter_colours.assign(setups, 0);
                     g_letter_colours[i] = g_letter_colour;
@@ -7834,6 +7867,7 @@ void plan_decodes(std::uint32_t prims) {
                     continue;
                 }
             if (shown && w[14] == 0x13u && !g_names.empty() && resolve_name(w)) continue;
+            if (g_letters_only) continue;
             const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
             const std::uint32_t bw = 1u << tw, bh = 1u << th;
             // Large dynamic text/glyph pages (such as Silent Hill 2's 512x512 message pages) are drawn with only a few pixels per setup:
@@ -8842,11 +8876,15 @@ void pace_present(bool tick, std::chrono::steady_clock::time_point due) {
     pace_present_inner(tick, due);
     g_gap_left = ms_since_start();
 }
+std::atomic<std::uint64_t> g_surface_presents{0};
 void surface_present() {
     std::FILE *f = gaps_file();
     const double t = f ? ms_since_start() : 0;
     const auto from = std::chrono::steady_clock::now();
-    wgpuSurfacePresent(g_surface);
+    if (wgpuSurfacePresent(g_surface) == WGPUStatus_Success)
+        g_surface_presents.fetch_add(1, std::memory_order_relaxed);
+    else
+        invalidate_picture();
     note_screen_wait(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count());
     if (f) std::fprintf(f, "%.3f %.3f %.3f %llu %d\n", g_gap_came, g_gap_left, ms_since_start() - t, static_cast<unsigned long long>(g_seen_frame.load(std::memory_order_relaxed)), g_fast.load(std::memory_order_relaxed) ? 1 : 0);
 }
@@ -9171,32 +9209,86 @@ WGPUBuffer make_buffer(std::uint64_t size, WGPUBufferUsage usage) {
     return wgpuDeviceCreateBuffer(g_device, &d);
 }
 
-// make_buffer that reports whether the device could hold the buffer (an out-of-memory or validation error inside error scopes): nullptr when
-// it could not, so a large optional buffer can be retried smaller instead of leaving an invalid buffer that ends the program at the next submit
-// (integrated graphics with little video memory: "Not enough memory left" in wgpuDeviceCreateBuffer)
-WGPUBuffer make_buffer_checked(std::uint64_t size, WGPUBufferUsage usage) {
+// wgpu may return a non-null but invalid handle on a validation or allocation
+// error. Check both scopes before replacing any working GPU resources.
+template<class Make> bool create_checked(Make make) {
     wgpuDevicePushErrorScope(g_device, WGPUErrorFilter_OutOfMemory);
     wgpuDevicePushErrorScope(g_device, WGPUErrorFilter_Validation);
-    WGPUBuffer b = make_buffer(size, usage);
-    struct Pop { bool done = false, failed = false; } pops[2];
-    for (Pop &pop : pops) {
+    const bool made = make();
+    // A late callback must not write into a returned stack frame. Each callback
+    // owns its result until delivered, even when the device cancels the scope.
+    struct Checks { std::atomic<unsigned> done{0}, passed{0}; };
+    const auto checks = std::make_shared<Checks>();
+    for (int i = 0; i < 2; ++i) {
         WGPUPopErrorScopeCallbackInfo cb = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
         cb.mode = WGPUCallbackMode_AllowProcessEvents;
         cb.callback = [](WGPUPopErrorScopeStatus status, WGPUErrorType type, WGPUStringView, void *u, void *) {
-            Pop &p = *static_cast<Pop *>(u);
-            p.failed = status == WGPUPopErrorScopeStatus_Success && type != WGPUErrorType_NoError;
-            p.done = true;
+            std::unique_ptr<std::shared_ptr<Checks>> holder(static_cast<std::shared_ptr<Checks> *>(u));
+            Checks &c = **holder;
+            if (status == WGPUPopErrorScopeStatus_Success && type == WGPUErrorType_NoError) ++c.passed;
+            ++c.done;
         };
-        cb.userdata1 = &pop;
+        cb.userdata1 = new std::shared_ptr<Checks>(checks);
         wgpuDevicePopErrorScope(g_device, cb);
     }
-    for (int i = 0; i < 1000 && !(pops[0].done && pops[1].done); ++i) pump();
-    if (pops[0].failed || pops[1].failed) {
+    for (int i = 0; i < 1000 && checks->done != 2; ++i) pump();
+    return made && checks->passed == 2;
+}
+
+WGPUBuffer make_buffer_checked(std::uint64_t size, WGPUBufferUsage usage) {
+    if (size > g_max_buffer_bytes || ((usage & WGPUBufferUsage_Storage) && size > g_max_binding_bytes)) return nullptr;
+    WGPUBuffer b = nullptr;
+    if (!create_checked([&] { return (b = make_buffer(size, usage)) != nullptr; })) {
         if (b) wgpuBufferRelease(b);
         return nullptr;
     }
     return b;
 }
+
+#ifdef PS2_AOT_ONLY
+// One sample per scale step on each axis. All three buffers must agree with
+// the raster program. Keep the active set intact until the new set is usable.
+struct ScaleBuffers {
+    WGPUBuffer vram = nullptr, scratch = nullptr, readback = nullptr;
+    ScaleBuffers() = default;
+    ScaleBuffers(const ScaleBuffers &) = delete;
+    ScaleBuffers &operator=(const ScaleBuffers &) = delete;
+    ~ScaleBuffers() { clear(); }
+
+    void clear() {
+        if (vram) wgpuBufferRelease(vram);
+        if (scratch) wgpuBufferRelease(scratch);
+        if (readback) wgpuBufferRelease(readback);
+        vram = scratch = readback = nullptr;
+    }
+
+    bool allocate(std::uint32_t scale) {
+        const std::uint64_t bytes = static_cast<std::uint64_t>(kMemorySize) * scale * scale;
+        // Exercise partial allocation failures without exhausting device memory.
+        const auto budget = std::strtoull(os::env("PS2_TEST_SCALE_BUDGET_MB").c_str(), nullptr, 10);
+        std::uint64_t used = 0;
+        const auto take = [&](std::uint64_t size, WGPUBufferUsage usage) -> WGPUBuffer {
+            used += size;
+            if (budget && (used >> 20) > budget) return nullptr;
+            return make_buffer_checked(size, usage);
+        };
+        const WGPUBufferUsage storage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+        vram = take(bytes, storage);
+        if (!vram) return false;
+        scratch = take(2 * bytes, storage);   // one full copy and two half-size display fields
+        if (!scratch) return false;
+        readback = take(bytes, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
+        return readback != nullptr;
+    }
+
+    void install() {
+        std::swap(vram, g_vram);
+        std::swap(scratch, g_scratch);
+        std::swap(readback, g_readback);
+        clear();  // release the old set before recompiling shaders and restoring VRAM
+    }
+};
+#endif
 
 // ---- SMAA (option bit 4) ----------------------------------------------------------------------------------------------------------------
 // Three compute passes of blit.wgsl (smaa_edges, smaa_weights, smaa_blend) before the present pass, on the picture in the scratch buffer
@@ -9468,6 +9560,13 @@ void film_ahead() {
     else film::rest();
 }
 
+bool g_spatial_active = false;
+WGPUTextureView g_spatial_target = nullptr;
+void reset_spatial() {
+    if (g_spatial_active) spatial::presenter.reset();
+    g_spatial_active = false;
+}
+
 // The picture onto the window's texture: the blit (blit.wgsl) and the overlay panel, one render pass. With `pipeline` (PS2_BLIT_CHECK)
 // that present pass instead of g_blit, and no overlay.
 void encode_present(WGPUCommandEncoder enc, WGPUTextureView view, const WGPUPassTimestampWrites *timestamps, WGPURenderPipeline pipeline = nullptr) {
@@ -9485,7 +9584,10 @@ void encode_present(WGPUCommandEncoder enc, WGPUTextureView view, const WGPUPass
     const float w = static_cast<float>(g_surface_width), h = static_cast<float>(g_surface_height);
     const float aspect = picture_aspect(w, h);
     const float vw = std::min(w, h * aspect), vh = vw / aspect;
-    wgpuRenderPassEncoderSetViewport(rp, (w - vw) * 0.5f, (h - vh) * 0.5f, vw, vh, 0.0f, 1.0f);
+    // The spatial host applies the display aspect and letterboxing once,
+    // after scaling. Use the entire intermediate image here.
+    if (view != g_spatial_target)
+        wgpuRenderPassEncoderSetViewport(rp, (w - vw) * 0.5f, (h - vh) * 0.5f, vw, vh, 0.0f, 1.0f);
     wgpuRenderPassEncoderSetPipeline(rp, pipeline ? pipeline : g_blit);
     wgpuRenderPassEncoderSetBindGroup(rp, 0, g_blit_group, 0, nullptr);
     wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
@@ -10253,7 +10355,7 @@ bool log_slow_readback(double ms) {
 // AMD under Proton; the log now says how often and how long)
 std::uint64_t g_readbacks = 0;
 double g_readback_ms = 0, g_readback_worst = 0;
-void read_back(WGPUBuffer source, std::uint64_t bytes, void *out, std::uint64_t offset = 0) {
+bool read_back(WGPUBuffer source, std::uint64_t bytes, void *out, std::uint64_t offset = 0) {
     post::drain();
     const bool diagnose = readback_log_enabled();
     const auto started = std::chrono::steady_clock::now();
@@ -10263,20 +10365,27 @@ void read_back(WGPUBuffer source, std::uint64_t bytes, void *out, std::uint64_t 
     wgpuQueueSubmit(g_queue, 1, &cmd);
     wgpuCommandBufferRelease(cmd);
     wgpuCommandEncoderRelease(enc);
-    bool done = false;
+    struct Map { bool done = false, ok = false; } result;
     WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
     cb.mode = WGPUCallbackMode_AllowProcessEvents;
     cb.callback = [](WGPUMapAsyncStatus status, WGPUStringView, void *flag, void *) {
         if (status != WGPUMapAsyncStatus_Success) std::fprintf(stderr, "[gpu] map failed %d\n", static_cast<int>(status));
-        *static_cast<bool *>(flag) = true;
+        auto &map = *static_cast<Map *>(flag);
+        map.ok = status == WGPUMapAsyncStatus_Success;
+        map.done = true;
     };
     const auto submitted = diagnose ? std::chrono::steady_clock::now() : started;
-    cb.userdata1 = &done;
+    cb.userdata1 = &result;
     wt::Scope s(wt::kWait);
     wgpuBufferMapAsync(g_readback, WGPUMapMode_Read, 0, bytes, cb);
-    wait_until(done);
+    wait_until(result.done);
+    if (!result.ok) return false;
     const auto ready = diagnose ? std::chrono::steady_clock::now() : started;
     const void *mapped = wgpuBufferGetConstMappedRange(g_readback, 0, bytes);
+#if defined(PS2_AOT_ONLY) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+    // The synthetic Metal test can simulate a missing VRAM range without losing the device.
+    if (bytes == kMemorySize && os::env("PS2_TEST_SCALE_READBACK_FAIL") == "1") mapped = nullptr;
+#endif
     if (mapped) std::memcpy(out, mapped, bytes);
     wgpuBufferUnmap(g_readback);
     {
@@ -10288,6 +10397,7 @@ void read_back(WGPUBuffer source, std::uint64_t bytes, void *out, std::uint64_t 
         std::chrono::duration<double, std::milli>(submitted - started).count(),
         std::chrono::duration<double, std::milli>(ready - submitted).count(),
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ready).count());
+    return mapped != nullptr;
 }
 
 void wait_gpu() {
@@ -11318,6 +11428,7 @@ static bool open_backend([[maybe_unused]] std::uint32_t backends, const char *na
     limits.maxStorageBufferBindingSize = supported.maxStorageBufferBindingSize;
     g_max_binding_bytes = supported.maxStorageBufferBindingSize;
     limits.maxBufferSize = supported.maxBufferSize;
+    g_max_buffer_bytes = supported.maxBufferSize;
     // The raster layout uses eight storage buffers plus a dynamic uniform.
     // wgpu can default to its four-buffer downlevel profile on Metal even
     // when the adapter offers enough slots. Request exactly what we use.
@@ -11377,7 +11488,51 @@ static bool open_backend([[maybe_unused]] std::uint32_t backends, const char *na
     return true;
 }
 
-static bool compile_pipelines();
+static bool compile_pipelines(std::uint32_t changing_to = 0);
+
+#ifdef PS2_AOT_ONLY
+// When letters are the only override, keep the ordinary decoder until we actually
+// reach 2x. Called only before the first binding or a drained scale change.
+static bool g_letters_pending = false;
+static void activate_letters(bool switching) {
+    if (!g_letters_pending || g_scale < 2 || !g_letters_shown.load(std::memory_order_relaxed)) return;
+    g_letters_pending = false;
+    // write_state restores the 1x VRAM mirror just after the switch. The current
+    // palette lives outside VRAM and must be seeded before the next partial upload.
+    std::array<std::uint32_t, kClutEntries> palette{};
+    constexpr std::uint64_t palette_bytes = kClutEntries * sizeof(std::uint32_t);
+    if (switching && !read_back(g_clut, palette_bytes, palette.data(), g_clut_slot * palette_bytes)) return;
+    constexpr std::uint32_t words = 8u << 20;  // 32 MiB for the glyph ring, no texture pack
+    WGPUBuffer expanded = make_buffer_checked(4ull * (kCachedWords + kDecodedWords + words),
+                                             WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
+    if (!expanded) return;
+    try {
+        load_letters(true);
+    } catch (const std::bad_alloc &) {
+        clear_letters();
+        decltype(g_state_vram_1x){}.swap(g_state_vram_1x);
+        decltype(g_dump_clut){}.swap(g_dump_clut);
+    }
+    if (!g_letters_loaded.load(std::memory_order_relaxed)) {
+        wgpuBufferRelease(expanded);
+        return;
+    }
+    g_dump_clut[g_clut_slot] = palette;
+    g_override_words = words;
+    wgpuBufferRelease(std::exchange(g_decoded, expanded));
+}
+#endif
+
+static void configure_scale(std::uint32_t scale) {
+    g_scale = scale;
+    g_copy_words = (kMemorySize / 4) * scale * scale;
+    g_field_words = g_copy_words / 2;
+    g_tile = tile_for_scale(scale);
+    g_split = g_split_wanted && (g_tile == 4 || g_tile == 8);
+    tiles::configure(static_cast<int>(scale), g_tile, g_strips, g_strip_ratio);
+    g_strips = tiles::strips() != 0;
+    ps2::set_video_scale(scale);
+}
 
 bool init(Mode m) {
     if (m == Mode::off) return false;
@@ -11488,7 +11643,9 @@ bool init(Mode m) {
     g_split = g_split_wanted && (g_tile == 4 || g_tile == 8);
     g_split_why = split_intel_default ? "Intel default; PS2_GPU_STRIPS=0 turns it off" : "PS2_GPU_STRIPS=2";
     g_field_words = (1u << 19) * g_scale * g_scale;
+#ifndef PS2_AOT_ONLY
     g_vram = make_buffer(static_cast<std::uint64_t>(kMemorySize) * g_scale * g_scale, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst);
+#endif
     std::vector<std::uint32_t> tables;
     swizzle_tables(tables);
     g_swizzle = tables;
@@ -11496,13 +11653,26 @@ bool init(Mode m) {
     g_tables = make_buffer(tables.size() * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
     wgpuQueueWriteBuffer(g_queue, g_tables, 0, tables.data(), tables.size() * 4);
     g_clut = make_buffer(static_cast<std::uint64_t>(kClutSlots) * kClutEntries * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst);
+#ifndef PS2_AOT_ONLY
     g_scratch = make_buffer((static_cast<std::uint64_t>(g_copy_words) + 2ull * g_field_words) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst);
+#endif
     g_cache = make_buffer(static_cast<std::uint64_t>(kCacheWords) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
     init_tex_overrides();
     load_mods();
     load_button_overlays();
     init_made();
+#ifdef PS2_AOT_ONLY
+    const std::string style = os::env("PS2_HD_LETTERS");
+    g_letters_pending = !g_tex_overrides_enabled && (style == "1" || style == "slim") && !os::env("PS2_HD_LETTERS_FILE").empty();
+    if (g_letters_pending) {
+        clear_letters();
+        g_letters_slim.store(style == "slim", std::memory_order_relaxed);
+    } else {
+        load_letters();
+    }
+#else
     load_letters();
+#endif
     g_world_refused = os::env("PS2_HD_TEXTURES") == "1" && !g_tex_made;
     film::init();
     mid::g_hz = std::atof(os::env("PS2_MID").c_str()), mid::g_on = mid::g_hz > 0, mid::g_by_frames = os::env("PS2_MID_CLOCK") == "frames", mid::g_often = os::env("PS2_MID_CLOCK") == "often", mid::g_stress = mid::g_often ? std::atoi(os::env("PS2_MID_STRESS").c_str()) : 0, mid::g_ticked = mid_tick;
@@ -11539,9 +11709,23 @@ bool init(Mode m) {
         std::fprintf(stderr, "[gpu] the graphics card has no room for %u MB of HD texture space: trying half\n", static_cast<unsigned>((static_cast<std::uint64_t>(g_override_words) * 4) >> 20));
         g_override_words /= 2;
     }
+#ifdef PS2_AOT_ONLY
+    // The software renderer takes over if even the minimum allocation fails.
+    // It runs at 1x and needs none of these caches.
+    const auto allocation_failed = [] {
+        for (WGPUBuffer *buffer : {&g_tables, &g_clut, &g_cache, &g_decoded})
+            if (*buffer) wgpuBufferRelease(std::exchange(*buffer, nullptr));
+        configure_scale(1);
+        return false;
+    };
+#endif
     if (!g_decoded) {
         std::fprintf(stderr, "[gpu] the graphics card has not enough free memory for the texture buffers (try a lower resolution, or close other programs)\n");
+#ifdef PS2_AOT_ONLY
+        return allocation_failed();
+#else
         g_decoded = make_buffer(static_cast<std::uint64_t>(kCachedWords) * 4 + kDecodedWords * 4 + (g_tex_overrides_enabled ? static_cast<std::uint64_t>(g_override_words) * 4 : 0), decoded_usage);
+#endif
     }
     if (g_tex_overrides_enabled)
         std::fprintf(stderr, "[gpu] HD texture space: %u MB%s\n", static_cast<unsigned>((static_cast<std::uint64_t>(g_override_words) * 4) >> 20), texture_pack || g_made_on ? "" : " (button icons only, no texture pack)");
@@ -11549,8 +11733,28 @@ bool init(Mode m) {
     if (const char *cache = std::getenv("PS2_DECODE_CACHE")) g_dec_on = std::atoi(cache) != 0, g_dec_small = std::atoi(cache) != 2;  // 0 off, 2 not for small batches
     g_dec_stat = !os::env("PS2_DECODE_CACHE_STAT").empty();
     dec_reset();
-    g_cache_copy.assign(kCacheWords, 0);
+#ifdef PS2_AOT_ONLY
+    // Leave room for the fixed texture caches before trying the chosen resolution.
+    // A failed attempt releases its entire partial set before trying 1x.
+    const auto start_scale = [](std::uint32_t scale) {
+        ScaleBuffers buffers;
+        if (!buffers.allocate(scale)) return false;
+        buffers.install();
+        return true;
+    };
+    if (!start_scale(g_scale)) {
+        if (g_scale == 1 || !start_scale(1)) {
+            std::fprintf(stderr, "[gpu] insufficient memory for the 1x render buffers\n");
+            return allocation_failed();
+        }
+        std::fprintf(stderr, "[gpu] could not allocate %ux render buffers, using 1x\n", g_scale);
+        configure_scale(1);
+    }
+    activate_letters(false);
+#else
     g_readback = make_buffer(static_cast<std::uint64_t>(g_copy_words) * 4, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
+#endif
+    g_cache_copy.assign(kCacheWords, 0);
     if (g_timestamps) {
         WGPUQuerySetDescriptor qd = WGPU_QUERY_SET_DESCRIPTOR_INIT;
         qd.type = WGPUQueryType_Timestamp;
@@ -11646,7 +11850,7 @@ static std::string with_subgroups(std::string text) {
     return text;
 }
 
-static bool compile_pipelines() {
+static bool compile_pipelines(std::uint32_t changing_to) {
     // PS2_GS_SHADER=<file>: use this WGSL text instead of the built-in one (shader experiments without a rebuild)
     std::string shader_text;
     if (const std::string path = os::env("PS2_GS_SHADER"); !path.empty()) {
@@ -11676,7 +11880,6 @@ static bool compile_pipelines() {
     // card under Vulkan the pictures are the same byte for byte with and without (FFX, Tiago's save at frames 37470 and 37500), so the
     // sums written out cost nothing there and give every card the same arithmetic. PS2_EXPLICIT_FMA=0 turns it off, =1 forces it.
     const bool fxc = g_dx12_compiler && std::strcmp(g_dx12_compiler, "FXC") == 0;
-    g_light_fxc = fxc;
     const bool explicit_fma = os::env("PS2_EXPLICIT_FMA") == "1" || (!fxc && os::env("PS2_EXPLICIT_FMA") != "0");
     if (explicit_fma) std::fprintf(stderr, "[gpu] shader sums written as fma() (%s)\n", g_dx12_compiler ? g_dx12_compiler : "all compilers but FXC; PS2_EXPLICIT_FMA=0: not");
     const auto compile_start = std::chrono::steady_clock::now();
@@ -11699,6 +11902,7 @@ static bool compile_pipelines() {
     if (trusted) std::fprintf(stderr, "[gpu] draw program without wgpu's run-time checks (%s)\n", trusted_why);
     WGPUShaderModule module = trusted ? wgpuDeviceCreateShaderModuleTrusted(g_device, &md, WGPUShaderRuntimeChecks_None) : wgpuDeviceCreateShaderModule(g_device, &md);
 #endif
+    if (!module) return false;
 #ifdef __EMSCRIPTEN__
     const bool module_trusted = false;
 #else
@@ -11749,20 +11953,13 @@ static bool compile_pipelines() {
     static const bool scan_half = os::env("PS2_SCAN_HALF") != "0";
     const bool has_strips = shader_text.empty() || shader_text.find("override STRIPS") != std::string::npos;
     const bool has_split = shader_text.empty() || shader_text.find("override SPLIT") != std::string::npos;
-    if (g_split && !has_split) {  // a shader from a file without SPLIT: whole tiles
-        std::fprintf(stderr, "[gpu] the shader has no SPLIT, so every tile is drawn by one workgroup\n");
-        g_split = g_split_wanted = false;
-    }
-    if (g_split) std::fprintf(stderr, "[gpu] split tiles: a workgroup per two rows, lists per tile (%s)\n", g_split_why);
-    g_upload_blocks = os::env("PS2_GPU_UPLOAD_BLOCKS") != "0" && (shader_text.empty() || shader_text.find("PS2_GPU_UPLOAD_BLOCKS") != std::string::npos);
-    g_upload_block_test = os::env("PS2_UPLOAD_BLOCK_TEST") != "0";
-    if (g_upload_blocks) std::fprintf(stderr, "[gpu] uploads in 8 x 8 squares (PS2_GPU_UPLOAD_BLOCKS=0 turns it off)\n");
-    if (g_strips && !has_strips) {  // a shader from a file that cannot read lists per strip: back to lists per tile (no list is built yet)
-        std::fprintf(stderr, "[gpu] the shader has no STRIPS, so the tile lists are kept per tile\n");
-        g_strips = false;
-        tiles::configure(static_cast<int>(g_scale), g_tile, false);
-    }
-    const int scale = static_cast<int>(g_scale), tile = g_tile;
+    // Variant and warmup threads keep their original constants while a
+    // different scale is prepared. Only the drawing thread commits a change.
+    const int scale = static_cast<int>(changing_to ? changing_to : g_scale);
+    const int tile = changing_to ? tile_for_scale(changing_to) : g_tile;
+    const bool split_wanted = g_split_wanted && has_split;
+    const bool use_strips = split_wanted || (g_strips && has_strips);
+    const bool with_strips = use_strips && (tile == 4 || tile == 8);
     const std::uint32_t sharp = g_sharp_2d;
     const bool edges = g_scale_edges;
     // `mip`: the draw program that reads mipmap levels (HAS_MIP in gs.wgsl); without it the program is the plain one. `strips`: the draw program for
@@ -11771,7 +11968,6 @@ static bool compile_pipelines() {
     // The constants of a program: given to wgpu with the plain programs (make_pipeline), written into the text for the versions
     // (make_variant). A shader loaded with PS2_GS_SHADER may lack the later ones; each is listed only when the shader declares it.
     const bool has_adds = shader_text.empty() || shader_text.find("override ADD_ONLY") != std::string::npos;
-    g_has_adds = has_adds;
     const bool has_layer_only = shader_text.empty() || shader_text.find("override LAYER_ONLY") != std::string::npos;
     const bool has_light = shader_text.empty() || shader_text.find("fn raster_light") != std::string::npos;
     auto constants_of = [=](bool mip, bool strips, int variant, bool add = false, bool layer = false, bool light = false, int ahead = 0) {   // ahead: for that resolution, not the one now (g_prepare)
@@ -11807,8 +12003,8 @@ static bool compile_pipelines() {
         }
         if (add) set(has_adds, "ADD_ONLY", 1.0);
         if (layer) set(has_layer_only, "LAYER_ONLY", 1.0);
-        set(has_strips, "STRIPS", strips && !g_split ? 1.0 : 0.0);  // (the plain programs get false and TILE rows)
-        set(has_split, "SPLIT", strips && g_split ? 1.0 : 0.0);       // the strip programs of split tiles (PS2_GPU_STRIPS=2)
+        set(has_strips, "STRIPS", strips && !split_wanted ? 1.0 : 0.0);  // (the plain programs get false and TILE rows)
+        set(has_split, "SPLIT", strips && split_wanted ? 1.0 : 0.0);       // the strip programs of split tiles (PS2_GPU_STRIPS=2)
         set(has_strips, "ROWS", strips ? 2.0 : static_cast<double>(tile_of));
         return list;
     };
@@ -11857,6 +12053,43 @@ static bool compile_pipelines() {
         wgpuShaderModuleRelease(m);
         return p;
     };
+    const auto build_required = [&](WGPUComputePipeline *out, WGPUComputePipeline &strip) {
+        const BigProgram big(BigProgram::kNow);
+        for (int i = 0; i < kPipelines; ++i) {
+#if defined(PS2_AOT_ONLY) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+            static bool fail_once = os::env("PS2_TEST_SCALE_PIPELINE_FAIL_ONCE") == "1";
+            if (changing_to && i == kRaster && std::exchange(fail_once, false)) return false;
+#endif
+            out[i] = make_pipeline(i, false);
+            if (!out[i]) return false;
+        }
+        if (with_strips) strip = make_pipeline(kRaster, false, true);
+        return !with_strips || strip != nullptr;
+    };
+    // A live switch must leave all current programs usable on failure,
+    // including the mip worker and variants that are still being built.
+    WGPUComputePipeline staged[kPipelines] = {}, staged_strip = nullptr;
+    if (changing_to && !create_checked([&] { return build_required(staged, staged_strip); })) {
+        for (auto p : staged) if (p) wgpuComputePipelineRelease(p);
+        if (staged_strip) wgpuComputePipelineRelease(staged_strip);
+        wgpuShaderModuleRelease(module);
+        return false;
+    }
+    g_light_fxc = fxc;
+    g_has_adds = has_adds;
+    if (g_split_wanted && !has_split) {  // a shader from a file without SPLIT: whole tiles
+        std::fprintf(stderr, "[gpu] the shader has no SPLIT, so every tile is drawn by one workgroup\n");
+        g_split = g_split_wanted = false;
+    }
+    if (split_wanted && with_strips) std::fprintf(stderr, "[gpu] split tiles: a workgroup per two rows, lists per tile (%s)\n", g_split_why);
+    g_upload_blocks = os::env("PS2_GPU_UPLOAD_BLOCKS") != "0" && (shader_text.empty() || shader_text.find("PS2_GPU_UPLOAD_BLOCKS") != std::string::npos);
+    g_upload_block_test = os::env("PS2_UPLOAD_BLOCK_TEST") != "0";
+    if (g_upload_blocks) std::fprintf(stderr, "[gpu] uploads in 8 x 8 squares (PS2_GPU_UPLOAD_BLOCKS=0 turns it off)\n");
+    if (g_strips && !has_strips) {
+        std::fprintf(stderr, "[gpu] the shader has no STRIPS, so the tile lists are kept per tile\n");
+        g_strips = false;
+        if (!changing_to) tiles::configure(scale, tile, false);
+    }
     // The mipmap variant of the draw program: most games never use it, and on FXC it would double the start. Built in a thread beside the
     // plain programs and the game's own start (the browser build has none and does it after them); a batch with a mipmap table waits for
     // it (pipeline_of).
@@ -11870,10 +12103,11 @@ static bool compile_pipelines() {
     if (g_raster_strips_mip) wgpuComputePipelineRelease(g_raster_strips_mip);
     for (int i = 0; i < kPipelines; ++i) {
         if (g_pipelines[i]) wgpuComputePipelineRelease(g_pipelines[i]);
-        g_pipelines[i] = nullptr;
+        g_pipelines[i] = staged[i];
     }
     g_raster_mip = nullptr;
-    g_raster_strips = g_raster_strips_mip = nullptr;
+    g_raster_strips = staged_strip;
+    g_raster_strips_mip = nullptr;
     g_raster_mip_ready.store(true, std::memory_order_release);  // nothing to wait for unless the thread below starts
     // the module is released by whoever finishes last: this function after the plain programs, the thread after its one
     auto users = std::make_shared<std::atomic<int>>(has_mip ? 2 : 1);
@@ -11898,15 +12132,15 @@ static bool compile_pipelines() {
 #ifndef __EMSCRIPTEN__
         wgpuShaderModuleAddRef(module);
         const std::shared_ptr<void> kept(module, [](void *m) { wgpuShaderModuleRelease(static_cast<WGPUShaderModule>(m)); });
-        const bool with_strips = g_strips || g_split;
-        g_prepare = [make_pipeline, kept, has_mip, with_strips](int to) {   // the plain programs, and the light versions there are now: what the first pictures at the new resolution are drawn with
+        g_prepare = [make_pipeline, kept, has_mip, use_strips](int to) {   // the plain programs, and the light versions there are now: what the first pictures at the new resolution are drawn with
             const auto one = [&](bool mip, bool strips, int variant, bool add, bool light) {
                 if (WGPUComputePipeline p = make_pipeline(kRaster, mip, strips, variant, add, false, light, to)) wgpuComputePipelineRelease(p);
             };
             const auto big = [&](bool mip) {
                 const BigProgram room(BigProgram::kFirst);
                 one(mip, false, kVariantAll, false, false);
-                if (with_strips) one(mip, true, kVariantAll, false, false);
+                const auto size = tile_for_scale(static_cast<std::uint32_t>(to));
+                if (use_strips && (size == 4 || size == 8)) one(mip, true, kVariantAll, false, false);
             };
             std::vector<std::thread> threads;
             if (has_mip) threads.emplace_back([&] { lower_this_thread(), big(true); });
@@ -11923,12 +12157,11 @@ static bool compile_pipelines() {
 #ifndef __EMSCRIPTEN__
     if (has_variants && variants_on()) warm_variants();   // (outside the lock: ask_variant takes it)
 #endif
-    const bool strips = g_strips || g_split;
-    const auto build_mip = [make_pipeline, release_module, strips]() {
+    const auto build_mip = [make_pipeline, release_module, with_strips]() {
         const BigProgram big(BigProgram::kFirst);
         const auto start = std::chrono::steady_clock::now();
         g_raster_mip = make_pipeline(kRaster, true);
-        if (strips) g_raster_strips_mip = make_pipeline(kRaster, true, true);
+        if (with_strips) g_raster_strips_mip = make_pipeline(kRaster, true, true);
         std::fprintf(stderr, "[gpu] mipmap draw program %s in %.0f ms\n", g_raster_mip ? "compiled" : "FAILED (levels are ignored)", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
         release_module();
     };
@@ -11938,13 +12171,12 @@ static bool compile_pipelines() {
         g_raster_mip_thread = new std::thread(build_mip);
     }
 #endif
-    {
-        const BigProgram big(BigProgram::kNow);
-        for (int i = 0; i < kPipelines; ++i) {
-            g_pipelines[i] = make_pipeline(i, false);
-            if (!g_pipelines[i]) return false;
-        }
-        if (strips && !(g_raster_strips = make_pipeline(kRaster, false, true))) return false;
+    if (!changing_to && !build_required(g_pipelines, g_raster_strips)) {
+#ifdef __EMSCRIPTEN__
+        if (has_mip) release_module();  // the synchronous mip build below will not run
+#endif
+        release_module();
+        return false;
     }
     std::fprintf(stderr, "[gpu] %d shaders compiled in %.0f ms\n", kPipelines, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - compile_start).count());
 #ifdef __EMSCRIPTEN__
@@ -16952,17 +17184,20 @@ bool finish_download(std::uint32_t serial) {
     return done;
 }
 
-void download(std::uint8_t *memory, std::uint32_t offset, std::uint32_t bytes) {
+static bool download_checked(std::uint8_t *memory, std::uint32_t offset, std::uint32_t bytes) {
     flush_all();
     if (g_live) hw::live_position(static_cast<std::uint32_t>(g_commands.size())), hw::live_reader(offset, static_cast<std::uint64_t>(offset) + bytes);
     if (g_scale == 1) {
         submit();
-        read_back(g_vram, bytes, memory + offset, offset);
-        return;
+        return read_back(g_vram, bytes, memory + offset, offset);
     }
     dispatch_linear(kResolve, bytes / 4, push_params({offset / 4}));
     submit();
-    read_back(g_scratch, bytes, memory + offset, offset);
+    return read_back(g_scratch, bytes, memory + offset, offset);
+}
+
+void download(std::uint8_t *memory, std::uint32_t offset, std::uint32_t bytes) {
+    download_checked(memory, offset, bytes);
 }
 
 // The depth round trip: a copy of graphics memory taken where a depth download stands in the drawing order,
@@ -17020,7 +17255,18 @@ struct Paste {
 } g_paste, g_paste_kept;
 
 void captures_clear() {
-    for (Capture &c : g_captures) c.valid = false;
+    std::uint64_t released = 0;
+    for (Capture &c : g_captures) {
+        c.valid = false;
+        // write_state runs after the switch commits. A lower scale no longer
+        // needs these oversized copies, and at 1x no capture ever reuses them.
+        if (c.buffer && c.scale > g_scale) {
+            wgpuBufferRelease(c.buffer);
+            released += c.capacity;
+            c = Capture{};
+        }
+    }
+    if (released) std::fprintf(stderr, "[gpu] released %llu bytes of capture buffers at %ux\n", static_cast<unsigned long long>(released), g_scale);
     g_paste.due = g_paste.watching = false;
     g_paste.next_capture = kCaptures;
 }
@@ -17239,9 +17485,10 @@ void read_state(std::vector<std::uint32_t> &vram, std::uint32_t &scale, std::vec
     submit();
     scale = g_scale;
     vram.resize(static_cast<std::size_t>(kMemorySize / 4) * g_scale * g_scale);
-    read_back(g_vram, vram.size() * 4, vram.data());
     clut.resize(kClutEntries);
-    read_back(g_clut, kClutEntries * 4, clut.data(), static_cast<std::uint64_t>(g_clut_slot) * kClutEntries * 4);
+    if (!read_back(g_vram, vram.size() * 4, vram.data()) ||
+        !read_back(g_clut, kClutEntries * 4, clut.data(), static_cast<std::uint64_t>(g_clut_slot) * kClutEntries * 4))
+        throw std::runtime_error("could not read graphics memory for the state");
 }
 
 namespace {
@@ -17310,6 +17557,10 @@ void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, co
     captures_clear();  // the pictures kept from before the state are not in its memory
     g_clock_loaded = true;
     mid::forget();
+    // Even an equal-size load belongs to a different point in the game.
+    // Never weave the last field from before a load into its first frame.
+    g_have_previous = false;
+    smaa::last_ran = false;
     ++g_picture_epoch;
     if (stat::g_on) stat::state_loaded();
     if (hwcache::g_on) hwcache::state_loaded();
@@ -17397,6 +17648,7 @@ void stats() {
 bool g_surface_opaque = false;  // the surface offers WGPUCompositeAlphaMode_Opaque (configure_surface)
 void configure_surface() {
     post::drain();  // no present of the old swap chain may be in flight
+    reset_spatial();
     ++g_picture_epoch;
     WGPUSurfaceConfiguration config = WGPU_SURFACE_CONFIGURATION_INIT;
     config.device = g_device;
@@ -17564,7 +17816,20 @@ bool attach_surface(const SurfaceTarget &target) {
     rd.vertex.module = module;
     rd.vertex.entryPoint = view("vs");
     rd.fragment = &fragment;
+#if defined(PS2_AOT_ONLY) && defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
+    // Session.mm sends only edge AA (1) and sharpening (4). Keep the full
+    // filter set for other hosts and leave custom test modules untouched.
+    WGPUConstantEntry extended = WGPU_CONSTANT_ENTRY_INIT;
+    if (blit_text.empty()) {
+        extended.key = view("EXTENDED_FILTERS");
+        extended.value = 0;
+        fragment.constantCount = 1;
+        fragment.constants = &extended;
+    }
+#endif
     g_blit = wgpuDeviceCreateRenderPipeline(g_device, &rd);
+    fragment.constantCount = 0;
+    fragment.constants = nullptr;
     {
         const std::string_view text = blit_text.empty() ? std::string_view(kBlitShader) : std::string_view(blit_text);
         smaa::make_pipelines(module, text.find("fn smaa_blend") != std::string_view::npos);
@@ -17811,6 +18076,19 @@ void vblank_seen(std::uint64_t frame) {
 
 std::uint32_t scale() { return g_scale; }
 
+std::uint64_t surface_presents() {
+#ifdef __EMSCRIPTEN__
+    return 0;
+#else
+    return g_surface_presents.load(std::memory_order_relaxed);
+#endif
+}
+
+void render_size(std::uint32_t &width, std::uint32_t &height) {
+    width = g_last_src.width * g_scale;
+    height = g_last_src.height * g_scale;
+}
+
 void set_scale(std::uint32_t new_scale) {
     new_scale = std::clamp<std::uint32_t>(new_scale, 1u, kMaxScale);
     if (new_scale == g_scale || g_mode == Mode::off || !g_device) {
@@ -17824,37 +18102,56 @@ void set_scale(std::uint32_t new_scale) {
         ps2::set_video_scale(g_scale);
         return;
     }
+#ifdef PS2_AOT_ONLY
+    ScaleBuffers next;
+    if (!next.allocate(new_scale)) {
+        std::fprintf(stderr, "[gpu] could not allocate %ux render buffers, keeping %ux\n", new_scale, g_scale);
+        ps2::set_video_scale(g_scale);
+        return;
+    }
+#endif
     if (g_pending.busy) finish_download(g_pending.serial);
     std::vector<std::uint32_t> base_vram(kMemorySize / 4);
-    download(reinterpret_cast<std::uint8_t *>(base_vram.data()), 0, kMemorySize);
+    if (!download_checked(reinterpret_cast<std::uint8_t *>(base_vram.data()), 0, kMemorySize)) {
+        std::fprintf(stderr, "[gpu] could not read VRAM for %ux, keeping %ux\n", new_scale, g_scale);
+        ps2::set_video_scale(g_scale);
+        return;
+    }
     wait_idle();
     finish_tiles(false);
     drop_stream();
     // the depth round trip's copies stay: each knows its scale, so a read still gives the game its bytes and a put-back at the new scale is refused
-
+#ifdef PS2_AOT_ONLY
+    if (!compile_pipelines(new_scale)) {
+        std::fprintf(stderr, "[gpu] could not prepare %ux shaders, keeping %ux\n", new_scale, g_scale);
+        ps2::set_video_scale(g_scale);
+        return;
+    }
+    // The glyph cache switches from 2x to 4x sheets across this boundary.
+    // A partially uploaded 2x sheet must never be completed as a 4x sheet.
+    if ((new_scale >= 3) != (g_scale >= 3)) forget_letter_pictures();
+#endif
     if (new_scale < g_scale) mid::g_more_room = true;
-    g_scale = new_scale;
-    ps2::set_video_scale(g_scale);
-    g_copy_words = (1u << 20) * g_scale * g_scale;
-    g_field_words = (1u << 19) * g_scale * g_scale;
-    g_tile = tile_for_scale(g_scale);
-    g_split = g_split_wanted && (g_tile == 4 || g_tile == 8);
-    tiles::configure(static_cast<int>(g_scale), g_tile, g_strips, g_strip_ratio);
-    g_strips = tiles::strips() != 0;
-
+    configure_scale(new_scale);
+#ifdef PS2_AOT_ONLY
+    next.install();
+    activate_letters(true);
+#else
     if (g_vram) wgpuBufferRelease(g_vram);
     if (g_scratch) wgpuBufferRelease(g_scratch);
     if (g_readback) wgpuBufferRelease(g_readback);
     g_vram = make_buffer(static_cast<std::uint64_t>(kMemorySize) * g_scale * g_scale, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst);
     g_scratch = make_buffer((static_cast<std::uint64_t>(g_copy_words) + 2ull * g_field_words) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst);
     g_readback = make_buffer(static_cast<std::uint64_t>(g_copy_words) * 4, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
+#endif
 
     rebuild_group();
     make_blit_group();
     smaa::reset_group();  // made again with the new scratch buffer at the next SMAA picture
 
+#ifndef PS2_AOT_ONLY
     compile_pipelines();
-
+#endif
     g_have_previous = false;
     write_state(base_vram, 1, {});
     if (g_last_src.width > 0 && g_last_src.height > 0 && g_blit_params) {
@@ -17978,6 +18275,35 @@ void picture_key(const DisplaySource &src, std::uint32_t (&key)[29]) {
                                      static_cast<std::uint32_t>(o.x), static_cast<std::uint32_t>(o.y), o.width, o.height, g_surface_width, g_surface_height,
                                      (g_options.widescreen ? 1u : 0u) | (g_options.stretch ? 2u : 0u) | (src.flat ? 4u : 0u) | (g_options.wide_10 ? 8u : 0u), ps2::video_options(), g_scale, g_overlay.on ? 1u : 0u, g_overlay.x, g_overlay.y, g_overlay.width, g_overlay.height, g_picture_epoch};
     std::memcpy(key, words, sizeof words);
+}
+
+// Present a completed, filtered picture without first acquiring a second
+// drawable from wgpu. A null view leaves the ordinary present path intact.
+std::optional<bool> try_spatial(const std::uint32_t words[16], bool redraw) {
+    auto &host = spatial::presenter;
+    if (!(words[7] & spatial::option) || !host.begin || g_overlay.on || mid::g_on) {
+        reset_spatial();
+        return {};
+    }
+    g_spatial_active = true;
+    g_spatial_target = host.begin(g_device, g_surface_format, {
+        words[0], words[1], g_surface_width, g_surface_height, words[5], words[6]},
+        [](const WGPUTextureDescriptor &desc, WGPUTexture &texture, WGPUTextureView &view) {
+            return create_checked([&] {
+                texture = wgpuDeviceCreateTexture(g_device, &desc);
+                if (texture) view = wgpuTextureCreateView(texture, nullptr);
+                return view != nullptr;
+            });
+        });
+    if (!g_spatial_target) return {};
+    // post::g_present_texture stays null, so submit cannot hand this view
+    // to the surface-presenting worker. Queue completion covers all writes.
+    submit(g_spatial_target);
+    g_spatial_target = nullptr;
+    return host.present(g_queue, [](bool shown) {
+        if (shown) g_surface_presents.fetch_add(1, std::memory_order_relaxed);
+        else invalidate_picture();
+    }, redraw);
 }
 
 bool present(const DisplaySource &given) {
@@ -18109,6 +18435,10 @@ bool present(const DisplaySource &given) {
     g_last_height = src.height;
     }
     if (log.on) log.lap(log.flush);
+    if (try_spatial(post::g_blit, false).has_value()) {
+        if (!mid::g_in_tick) film_ahead();
+        return true;
+    }
     static FakeStatus fake;
     WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
     const auto acquire_from = PresentLog::Clock::now();
@@ -18126,7 +18456,10 @@ bool present(const DisplaySource &given) {
     if (log.on) log.lap(log.acquire);
     const bool reconfigure = note_acquire(st.status, acquire_ms);
     note_screen_wait(acquire_ms);
-    if (st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal && st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
+    const bool acquired = st.status == WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal ||
+                          st.status == WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal;
+    WGPUTextureView target = acquired && st.texture ? wgpuTextureCreateView(st.texture, nullptr) : nullptr;
+    if (!target) {
         if (st.texture) wgpuTextureRelease(st.texture);
         submit();  // the chip still gets the work; only the screen misses this picture
         if (between) mid::put_back();
@@ -18134,7 +18467,6 @@ bool present(const DisplaySource &given) {
         if (reconfigure) configure_surface();
         return true;
     }
-    WGPUTextureView target = wgpuTextureCreateView(st.texture, nullptr);
     const auto submit_from = PresentLog::Clock::now();
     ps2::hitch::enter_present_stage("submitting the picture (submit)");
     post::g_present_texture = st.texture;
@@ -18301,10 +18633,12 @@ void set_overlay(const std::uint32_t *rgba, std::uint32_t width, std::uint32_t h
     g_overlay.on = g_overlay.group != nullptr;
 }
 
-bool present_again() {
+void invalidate_picture() { g_picture_epoch.fetch_add(1, std::memory_order_relaxed); }
+
+bool present_again(bool update_scale) {
     if (!g_surface) return false;
     post::drain();
-    apply_pending_scale();
+    if (update_scale) apply_pending_scale();
     if (!g_have_previous) return false;
     // the same picture as the last present (its fields are still in the scratch buffer: the game draws nothing while it waits), with the
     // window's size and the picture look of now
@@ -18323,6 +18657,7 @@ bool present_again() {
     if (words[15] && ran) words[4] = blend_was, smaa::last_blend = blend_was;
     wgpuQueueWriteBuffer(g_queue, g_blit_params, 0, words, 32);
     if (words[15]) wgpuQueueWriteBuffer(g_queue, g_smaa_params, 0, words + 8, 32);
+    if (const auto shown = try_spatial(words, true)) return *shown;
     WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
     wgpuSurfaceGetCurrentTexture(g_surface, &st);
     if (st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal && st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
@@ -18331,13 +18666,20 @@ bool present_again() {
         return false;
     }
     WGPUTextureView target = wgpuTextureCreateView(st.texture, nullptr);
+    if (!target) {
+        wgpuTextureRelease(st.texture);
+        return false;
+    }
     submit(target);
+    bool shown = true;
 #ifndef __EMSCRIPTEN__
-    wgpuSurfacePresent(g_surface);
+    shown = wgpuSurfacePresent(g_surface) == WGPUStatus_Success;
+    if (shown) g_surface_presents.fetch_add(1, std::memory_order_relaxed);
+    else invalidate_picture();
 #endif
     wgpuTextureViewRelease(target);
     wgpuTextureRelease(st.texture);
-    return true;
+    return shown;
 }
 
 double busy_ms() {

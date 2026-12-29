@@ -18,16 +18,26 @@ python3 -m unittest discover -s ios/tests
 compile=(xcrun clang++ -std=c++20 -O2 -ffp-contract=off -I"$engine/host" -I"$engine/recomp" -I"$engine/runtime/include")
 "${compile[@]}" "$engine/tests/stick_map.cpp" -o "$tests/check-sticks"
 "$tests/check-sticks"
+"${compile[@]}" ios/tests/pad.cpp -o "$tests/check-pad"
+"$tests/check-pad"
+echo "Touch and controller input passed"
+"${compile[@]}" -fsyntax-only ios/tests/picture.cpp
+echo "Render limits and filter combinations passed"
+"${compile[@]}" -DPS2_AOT_ONLY -I"$engine/runtime/src" "$engine/runtime/src/gs/queue.cpp" ios/tests/queue.cpp -o "$tests/check-queue"
+"$tests/check-queue"
 "${compile[@]}" "$engine/host/stretch.cpp" "$engine/tests/stretch_test.cpp" -o "$tests/check-stretch"
 "$tests/check-stretch" > "$tests/audio-upstream.log" || { grep FAIL "$tests/audio-upstream.log" || true; exit 1; }
 tail -1 "$tests/audio-upstream.log"
 "${compile[@]}" "$engine/host/stretch.cpp" ios/tests/audio.cpp -o "$tests/check-audio"
 "$tests/check-audio"
+"${compile[@]}" "$engine/host/stretch.cpp" ios/tests/pipe.cpp -o "$tests/check-pipe"
+"$tests/check-pipe"
 cmake -S "$engine" -B "$tests" -G 'Unix Makefiles' -DCMAKE_BUILD_TYPE=Release -DPS2_AOT_ONLY=ON
 targets=(ps2icachetest ps2dispatchmoduletest ps2savetest ps2savenamestest ps2pacetest ps2mmitest ps2disclayerstest)
 cmake --build "$tests" --target "${targets[@]}" --parallel 4
 "${compile[@]}" ios/tests/static_dispatch.cpp "$tests/libps2runtime.a" -o "$tests/check-dispatch"
-for program in "${targets[@]}" check-dispatch; do
+"${compile[@]}" -I"$engine/runtime/src" ios/tests/quick_choice.cpp "$tests/libps2runtime.a" -o "$tests/check-quick-choice"
+for program in "${targets[@]}" check-dispatch check-quick-choice; do
     (cd "$tests" && "./$program" > "$program.log" 2>&1) || { echo "Failed. See $tests/$program.log"; exit 1; }
     echo "$program passed"
 done

@@ -68,6 +68,28 @@ struct Dma {
 constexpr std::uint32_t kPageBytes = 528, kPages = 0x4000, kBlockPages = 16;
 constexpr std::size_t kCardBytes = static_cast<std::size_t>(kPageBytes) * kPages;
 
+#ifdef __APPLE__
+// Files can replace a card while the game is paused. A lock excludes another
+// game session, but an external file manager does not participate in it.
+struct CardRevision {
+    dev_t device{};
+    ino_t inode{};
+    off_t size{};
+    timespec written{};
+    bool valid = false;
+    static CardRevision read(const std::string &file) {
+        struct stat entry{};
+        if (::lstat(file.c_str(), &entry) != 0) return {0, 0, 0, {}, errno == ENOENT};
+        return {entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtimespec, S_ISREG(entry.st_mode)};
+    }
+    bool matches(const std::string &file) const {
+        const CardRevision now = read(file);
+        return valid && now.valid && device == now.device && inode == now.inode && size == now.size &&
+               written.tv_sec == now.written.tv_sec && written.tv_nsec == now.written.tv_nsec;
+    }
+};
+#endif
+
 struct Card {
     bool present = false;
     bool looked = false;  // the card file was looked at (once per run: a game resets the IOP several times while it boots)
@@ -76,6 +98,9 @@ struct Card {
     os::FileLock owner;      // "<--memcard file>.lock", held for the whole run: no second run uses the same card
     bool backed_up = false;  // a copy of the card file went to its backups folder on this run (or the newest one there was the same)
     std::chrono::steady_clock::time_point backup_time{};
+#ifdef __APPLE__
+    CardRevision revision;
+#endif
     std::vector<std::uint8_t> data;
     std::size_t address = 0;
     std::uint8_t term = 0x55;
@@ -457,24 +482,29 @@ std::vector<std::filesystem::path> list_backups(const std::string &card) {
 
 // Copies the card file as it is now into its backups folder (see above). `must`: whatever the time since the last copy (the card
 // about to be written fails the check, so the file there may be the last whole card). Called with the card lock held, before the
-// file is replaced; a copy that cannot be made is said once and does not stop the card write.
-void back_up(Card &c, bool must) {
+// file is replaced. A failed backup blocks an incomplete write over a good card.
+bool back_up(Card &c, bool must) {
 #ifdef __EMSCRIPTEN__
     (void)c;
     (void)must;
+    return true;
 #else
     namespace fs = std::filesystem;
     const auto now = std::chrono::steady_clock::now();
-    if (!must && c.backed_up && now - c.backup_time < kBackupEvery) return;
-    c.backed_up = true;
-    c.backup_time = now;
+    if (!must && c.backed_up && now - c.backup_time < kBackupEvery) return true;
     std::vector<std::uint8_t> current;
     std::string why;
-    if (read_card_file(c.file, current, why) != CardFile::good) return;  // nothing there yet, or nothing worth keeping
+    const auto status = read_card_file(c.file, current, why);
+    if (status != CardFile::good) return status != CardFile::unusable;
+    auto copied = [&] {
+        c.backed_up = true;
+        c.backup_time = now;
+        return true;
+    };
     const std::vector<fs::path> earlier = list_backups(c.file);
     if (!earlier.empty()) {
         std::vector<std::uint8_t> newest;
-        if (read_card_file(os::utf8(earlier.front()), newest, why) == CardFile::good && newest == current) return;
+        if (read_card_file(os::utf8(earlier.front()), newest, why) == CardFile::good && newest == current) return copied();
     }
     const fs::path dir = backups_dir(c.file);
     std::error_code error;
@@ -486,11 +516,12 @@ void back_up(Card &c, bool must) {
         static bool complained = false;
         if (!complained) std::fprintf(stderr, "[mc] warning: no backup of the card was made: %s\n", why.c_str());
         complained = true;
-        return;
+        return false;
     }
     std::fprintf(stderr, "[mc] backup of the card file before it is replaced: %s\n", os::utf8(target).c_str());
     const std::vector<fs::path> all = list_backups(c.file);
     for (std::size_t i = kKeepBackups; i < all.size(); ++i) fs::remove(all[i], error);
+    return copied();
 #endif
 }
 
@@ -611,6 +642,9 @@ void load_card() {
                      c.crash_file.c_str(), c.file.c_str());
     if (got == CardFile::good) c.data.swap(data);
     else c.data.assign(kCardBytes, 0xFF);
+#ifdef __APPLE__
+    c.revision = CardRevision::read(c.file);
+#endif
     other_discs_saves(c);
     c.present = true;
     std::fprintf(stderr, "[mc] card in slot 1: %s%s\n", c.file.c_str(), got == CardFile::good ? "" : " (new, unformatted)");
@@ -790,7 +824,7 @@ bool write_card_file(Card &c, bool hurry) {
     static bool said = false;
     if (!problem.empty() && !said) std::fprintf(stderr, "[mc] warning: the card the game has now fails the check (%s); the card file is copied before it is replaced\n", problem.c_str());
     said = said || !problem.empty();
-    if (!hurry || !problem.empty()) back_up(c, !problem.empty());
+    if ((!hurry || !problem.empty()) && !back_up(c, !problem.empty()) && !problem.empty()) return false;
     saves::to_file(c.data.data(), c.data.size());
     const bool done = os::replace_file(c.file, c.data.data(), c.data.size());
     saves::back_to_game(c.data.data(), c.data.size());
@@ -844,13 +878,24 @@ void write_card(bool hurry) {
     }
     if (!c.dirty.exchange(false)) return;  // another thread wrote it in the meantime
     c.quiet = 0;
+#ifdef __APPLE__
+    if (!c.revision.matches(c.file)) {
+        c.dirty = true;
+        if (g_options.on_memcard_write_failed) g_options.on_memcard_write_failed(true);
+        return;
+    }
+#endif
     if (!write_card_file(c, hurry)) {
         static bool complained = false;
         if (!complained) std::fprintf(stderr, "[mc] cannot write %s (the card stays in memory and is tried again)\n", c.file.c_str());
         complained = true;
         c.dirty = true;
+        if (g_options.on_memcard_write_failed) g_options.on_memcard_write_failed(false);
         return;
     }
+#ifdef __APPLE__
+    c.revision = CardRevision::read(c.file);
+#endif
     std::fprintf(stderr, "[mc] card file written: %s\n", c.file.c_str());
     if (g_options.on_memcard_saved) g_options.on_memcard_saved();
 }

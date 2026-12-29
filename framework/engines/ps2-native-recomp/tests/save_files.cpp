@@ -140,6 +140,20 @@ int run_child(const std::string &mode, const std::string &card) {
     }
     ps2::iop::sio2::reset();
     ps2::iop::sio2::flush_cards();  // frame 0: the test switch marks the card as changed
+#ifdef __APPLE__
+    if (mode == "replaced-card") {
+        ps2::flush_memory_card(false);
+        ps2::iop::sio2::flush_cards();  // a second card write, still inside the backup interval
+        auto timestamp = fs::last_write_time(card);
+        fs::rename(card + ".external", card);
+        fs::last_write_time(card, timestamp);
+        bool conflict = false;
+        ps2::g_options.on_memcard_write_failed = [&](bool replaced) { conflict = replaced; };
+        ps2::flush_memory_card(false);
+        ps2::g_options.on_memcard_write_failed = {};
+        return conflict ? 0 : 1;
+    }
+#endif
     if (mode == "crash-card") return ps2::save_memory_card_after_crash(nullptr) == 1 ? 0 : 1;
     ps2::flush_memory_card(false);
     return 0;
@@ -281,6 +295,16 @@ void damaged_case(const std::string &what, const Bytes &damage) {
 
 // The check of a card, the backups and the lock.
 void guard_cases() {
+#ifdef __APPLE__
+    {
+        const fs::path dir = fresh_folder(), card = dir / "card.ps2";
+        const Bytes restored = valid_card(73);
+        write_file(card, valid_card(71));
+        write_file(dir / "card.ps2.external", restored);
+        check(child("replaced-card", card) == 0 && read_file(card) == restored,
+              "card changed in Files with the same timestamp: report conflict and preserve restored card");
+    }
+#endif
     {
         Bytes card = valid_card(20);
         check(whole(card), "check: a formatted card with the right ECC passes");
@@ -366,6 +390,15 @@ void guard_cases() {
         check(same_but_marker(read_file(card), damage), "damaged, no backup: the card was used as it is (the save is on it)");
     }
     {
+        // A failed backup must never permit a broken card to replace a good one.
+        const fs::path dir = fresh_folder(), card = dir / "card.ps2";
+        const Bytes before = valid_card(67);
+        write_file(card, before);
+        write_file(dir / "card.backups", Bytes(1, 0));  // cannot create the backup folder
+        check(child("raw-card", card) == 0 && read_file(card) == before, "blocked backup: keep the last whole card");
+        check(child("card", card) == 0 && has_marker(read_file(card)), "blocked backup: a valid save can still complete");
+    }
+    {
         // the game's card fails the check when it is written (a page cut in the middle): the file it replaces is copied first, and
         // the next run goes back to that copy
         const fs::path dir = fresh_folder(), card = dir / "card.ps2", backups = dir / "card.backups";
@@ -420,6 +453,18 @@ void file_cases() {
     check(read_file(target) == before, "write that cannot start: the old file is whole");
     fs::remove_all(dir / "state.p2s.tmp");
 
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+    const auto temp = dir / "state.p2s.tmp";
+    fs::create_symlink(target, temp);
+    check(!ps2::os::replace_file(target.string(), next.data(), next.size(), &why) && read_file(target) == before,
+          "temporary symlink: the original save survived");
+    fs::remove(temp);
+    fs::create_hard_link(target, temp);
+    check(!ps2::os::replace_file(target.string(), next.data(), next.size(), &why) && read_file(target) == before,
+          "temporary hard link: the original save survived");
+    fs::remove(temp);
+    write_file(temp, Bytes(32, 0));  // an interrupted write is safe to replace
+#endif
     check(ps2::os::replace_file(target.string(), next.data(), next.size(), &why), "normal write: it succeeds");
     check(read_file(target) == next, "normal write: the new content is there");
     check(!fs::exists(dir / "state.p2s.tmp"), "normal write: no temporary file is left");

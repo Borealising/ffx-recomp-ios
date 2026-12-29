@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <string>
 #include <functional>
+#include <iterator>
 #include <mutex>
 #include <cstdio>
 #include <cstdlib>
@@ -2694,14 +2695,40 @@ void render_state(ps2::state::Stream &s) {
                 return;
             }
         }
-        gpu::download(g_memory);
         gpu::read_state(vram, scale, clut);
+        // As in quick::whole_state, the console-size copy is the first sample
+        // of each word. Derive it from the same checked readback.
+        const auto samples = scale * scale;
+        if (samples == 1) std::memcpy(g_memory, vram.data(), kMemorySize);
+        else for (std::size_t i = 0; i < kMemorySize / 4; ++i)
+            std::memcpy(g_memory + i * 4, &vram[i * samples], 4);
     }
 #endif
     s.bytes(g_memory, kMemorySize);
     s.pod(scale);
-    s.vec(vram);
-    s.vec(clut);
+    if (s.saving()) {
+        s.vec(vram);
+        s.vec(clut);
+    } else {
+        // CPU saves have only g_memory and two empty vectors. GPU saves have
+        // every sample of every word and a full palette. Check both counts
+        // before resizing, including when loading a GPU save on the CPU.
+        const auto words = s.count(0, sizeof(std::uint32_t));
+        if (words) {
+            constexpr std::uint32_t kMaxSavedScale = 8;  // gpu.cpp kMaxScale
+            if (!scale || scale > kMaxSavedScale || words != (kMemorySize / 4u) * scale * scale)
+                throw std::runtime_error("invalid graphics memory size in state");
+            vram.resize(words);
+            s.bytes(vram.data(), words * sizeof(std::uint32_t));
+        }
+        const auto colors = s.count(0, sizeof(std::uint32_t));
+        if (colors != (words ? std::size(g_state.clut) : 0))
+            throw std::runtime_error("invalid palette size in state");
+        if (colors) {
+            clut.resize(colors);
+            s.bytes(clut.data(), colors * sizeof(std::uint32_t));
+        }
+    }
 #ifdef PS2_GPU
     if (s.loading() && gpu_on()) {
         if (vram.empty()) {

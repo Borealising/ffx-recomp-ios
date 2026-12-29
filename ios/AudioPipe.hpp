@@ -19,7 +19,9 @@ class AudioPipe {
     }
     ps2sound::SoundPipe pipe{config()};
     std::atomic<bool> muted{true};
+    std::atomic<bool> quietStart{false};
     std::array<std::int16_t, 2048> block{};
+    double callbackEnd = -1; // device thread only
 
     static double now() {
         return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -27,9 +29,12 @@ class AudioPipe {
 
 public:
     void setMuted(bool value) {
+        if (!value && muted.load()) quietStart.store(true);
         if (muted.exchange(value) != value && value) flush();
     }
     void flush() { pipe.flush(); }
+    void noteWait(double seconds) { pipe.note_wait(seconds); }
+    double tempo() const { return pipe.tempo(); }
     unsigned queued() const { return unsigned(std::max(0.0, pipe.queued_ms() * 48.0)); }
 
     void push(const std::int16_t *in, std::size_t frames, double when = now()) {
@@ -51,9 +56,20 @@ public:
             return 0;
         }
         std::size_t delivered = 0;
+        bool resumed = frames && quietStart.exchange(false);
+        // Some route changes stop callbacks without muting the session. Drop
+        // an accumulated backlog at restart, before playing stale samples.
+        if (frames && !resumed && callbackEnd >= 0 && when - callbackEnd > 0.25 && pipe.queued_ms() > 250) {
+            pipe.flush();
+            resumed = true;
+        }
+        if (frames) callbackEnd = when + frames / 48000.0;
         for (std::size_t offset = 0; offset < frames;) {
             const auto n = std::min(frames - offset, block.size() / 2);
             delivered += pipe.render(block.data(), n, when + offset / 48000.0);
+            // An uninterrupted load fades the final sample to avoid a click.
+            // After an audio interruption the output was already silent.
+            if (resumed && !offset && !delivered) std::fill_n(block.data(), 2 * n, 0);
             for (std::size_t i = 0; i < n; ++i) {
                 left[offset + i] = block[2 * i] / 32768.f;
                 right[offset + i] = block[2 * i + 1] / 32768.f;

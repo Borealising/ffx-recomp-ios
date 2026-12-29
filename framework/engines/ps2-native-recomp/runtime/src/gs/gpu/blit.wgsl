@@ -1,3 +1,8 @@
+// The iOS presenter leaves out SMAA, temporal AA and detail enhancement.
+// Specializing them away removes a storage-buffer branch from every tap.
+override EXTENDED_FILTERS: bool = true;
+const NEAREST: u32 = 32u;
+const PLAIN_CUBIC: u32 = 64u; // modifier for the cubic look (bit 2)
 const SHARPNESS: f32 = 0.14;
 // Smooth edges: how slanted an edge must be (smaller direction part / larger one) and how far along it the blend may reach.
 const EDGE_SLANT: f32 = 0.04;
@@ -40,13 +45,12 @@ fn texel(base: u32, x: i32, y: i32) -> vec4<f32> {
     let cx = u32(clamp(x, 0, i32(blit.width) - 1));
     let cy = u32(clamp(y, 0, i32(blit.height) - 1));
     // SMAA (option bit 4): the pictures are the smaa_blend results (current and previous are places in smaa_view)
-    if ((blit.options & 16u) != 0u) { return unpack4x8unorm(smaa_view[base + cy * blit.width + cx]); }
+    if (EXTENDED_FILTERS && (blit.options & 16u) != 0u) { return unpack4x8unorm(smaa_view[base + cy * blit.width + cx]); }
     return unpack4x8unorm(pixels[base + cy * blit.width + cx]);
 }
 
-// Three ways to enlarge the picture to the window (bit 2 below). Sharp (the default of bit 1 = 0): every PS2 pixel stays a hard square and only
-// its border blends, the way an emulator shows it. Soft (bit 1): a plain smooth blend between neighbouring pixels everywhere,
-// which is closest to what a TV did to the picture. Sharp (bit 2): see sharp_scene.
+// The default keeps each PS2 pixel square and blends its border. Bit 1
+// uses plain bilinear interpolation, also used for smoothing cubic edges.
 fn sample(base: u32, uv: vec2<f32>) -> vec4<f32> {
     let size = vec2<f32>(f32(blit.width), f32(blit.height));
     let t = uv * size;
@@ -96,7 +100,7 @@ fn row4(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>, w: vec4<f32>) ->
     return a * w.x + b * w.y + c * w.z + d * w.w;
 }
 
-// Sharp look: a Catmull-Rom cubic enlargement (text and the health bar keep their edges, unlike a plain blend), then a light
+// Both cubic looks share a Catmull-Rom enlargement. Sharp then adds a light
 // contrast-adaptive sharpening: the pixel is pushed away from the average of its four neighbours on the screen, less where the
 // neighbourhood is already near black or white (so that edges do not get halos). Written from the public description of the idea
 // (the amount follows how much room there is to the nearest of 0 and 1), not from any source code.
@@ -127,26 +131,29 @@ fn sharp_scene(uv: vec2<f32>, edges: bool) -> vec3<f32> {
     let t31 = scene_texel(x + 0, y + 2);
     let t32 = scene_texel(x + 1, y + 2);
     let t33 = scene_texel(x + 2, y + 2);
-    // one screen pixel in source pixels (at most one source pixel, so the neighbours stay inside the 4x4 block)
-    let d = clamp(size / vec2<f32>(f32(blit.out_width), f32(blit.out_height)), vec2<f32>(0.0), vec2<f32>(0.99));
     let cx = catmull_rom(f.x);
     let cy = catmull_rom(f.y);
-    let lx = linear_weights(f.x);
-    let ly = linear_weights(f.y);
-    let wxm = linear_weights(f.x - d.x);
-    let wxp = linear_weights(f.x + d.x);
-    let wyn = linear_weights(f.y - d.y);
-    let wys = linear_weights(f.y + d.y);
     let c = row4(t00, t01, t02, t03, cx) * cy.x + row4(t10, t11, t12, t13, cx) * cy.y + row4(t20, t21, t22, t23, cx) * cy.z + row4(t30, t31, t32, t33, cx) * cy.w;
-    let n = row4(t00, t01, t02, t03, lx) * wyn.x + row4(t10, t11, t12, t13, lx) * wyn.y + row4(t20, t21, t22, t23, lx) * wyn.z + row4(t30, t31, t32, t33, lx) * wyn.w;
-    let s = row4(t00, t01, t02, t03, lx) * wys.x + row4(t10, t11, t12, t13, lx) * wys.y + row4(t20, t21, t22, t23, lx) * wys.z + row4(t30, t31, t32, t33, lx) * wys.w;
-    let w = row4(t00, t01, t02, t03, wxm) * ly.x + row4(t10, t11, t12, t13, wxm) * ly.y + row4(t20, t21, t22, t23, wxm) * ly.z + row4(t30, t31, t32, t33, wxm) * ly.w;
-    let e = row4(t00, t01, t02, t03, wxp) * ly.x + row4(t10, t11, t12, t13, wxp) * ly.y + row4(t20, t21, t22, t23, wxp) * ly.z + row4(t30, t31, t32, t33, wxp) * ly.w;
-    let mn = min(min(min(n, s), min(w, e)), c);
-    let mx = max(max(max(n, s), max(w, e)), c);
-    let amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3<f32>(0.0001)), vec3<f32>(0.0), vec3<f32>(1.0)));
-    let k = -amp * SHARPNESS;
-    let sharp = (c + (n + s + w + e) * k) / (1.0 + 4.0 * k);
+    var sharp = c;
+    if ((blit.options & PLAIN_CUBIC) == 0u) {
+        // one screen pixel in source pixels (at most one source pixel, so the neighbours stay inside the 4x4 block)
+        let d = clamp(size / vec2<f32>(f32(blit.out_width), f32(blit.out_height)), vec2<f32>(0.0), vec2<f32>(0.99));
+        let lx = linear_weights(f.x);
+        let ly = linear_weights(f.y);
+        let wxm = linear_weights(f.x - d.x);
+        let wxp = linear_weights(f.x + d.x);
+        let wyn = linear_weights(f.y - d.y);
+        let wys = linear_weights(f.y + d.y);
+        let n = row4(t00, t01, t02, t03, lx) * wyn.x + row4(t10, t11, t12, t13, lx) * wyn.y + row4(t20, t21, t22, t23, lx) * wyn.z + row4(t30, t31, t32, t33, lx) * wyn.w;
+        let s = row4(t00, t01, t02, t03, lx) * wys.x + row4(t10, t11, t12, t13, lx) * wys.y + row4(t20, t21, t22, t23, lx) * wys.z + row4(t30, t31, t32, t33, lx) * wys.w;
+        let w = row4(t00, t01, t02, t03, wxm) * ly.x + row4(t10, t11, t12, t13, wxm) * ly.y + row4(t20, t21, t22, t23, wxm) * ly.z + row4(t30, t31, t32, t33, wxm) * ly.w;
+        let e = row4(t00, t01, t02, t03, wxp) * ly.x + row4(t10, t11, t12, t13, wxp) * ly.y + row4(t20, t21, t22, t23, wxp) * ly.z + row4(t30, t31, t32, t33, wxp) * ly.w;
+        let mn = min(min(min(n, s), min(w, e)), c);
+        let mx = max(max(max(n, s), max(w, e)), c);
+        let amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3<f32>(0.0001)), vec3<f32>(0.0), vec3<f32>(1.0)));
+        let k = -amp * SHARPNESS;
+        sharp = (c + (n + s + w + e) * k) / (1.0 + 4.0 * k);
+    }
     if (!edges) { return sharp; }
     // edge_aa's source pixel (the one uv falls in) is the block's (1, 1) or (2, 2) or a mix of the two per axis
     let at = vec2<i32>(floor(uv * size));
@@ -248,7 +255,8 @@ fn reduced_scene(uv: vec2<f32>) -> vec3<f32> {
 // (a little, a lot) against the four reductions one window pixel around, kept within their lowest and highest colours (no halos).
 // Before, every look gave the same picture there (4x and up in a 1440p window).
 fn reduced_look(uv: vec2<f32>, c: vec3<f32>) -> vec3<f32> {
-    if ((blit.options & 2u) != 0u) { return c; }
+    // Bilinear and plain cubic use the same antialiased area average.
+    if ((blit.options & 2u) != 0u || (blit.options & (4u | PLAIN_CUBIC)) == (4u | PLAIN_CUBIC)) { return c; }
     let size = vec2<f32>(f32(blit.width), f32(blit.height));
     let fp = size / vec2<f32>(f32(blit.out_width), f32(blit.out_height));
     let p = uv * size - 0.5;
@@ -292,7 +300,7 @@ fn look_at(uv: vec2<f32>) -> vec3<f32> {
     var c: vec3<f32>;
     if (reduced()) {
         c = reduced_look(uv, reduced_scene(uv));
-        if ((blit.options & 0x2000000u) != 0u) { c = detail_look(uv, c); }
+        if (EXTENDED_FILTERS && (blit.options & 0x2000000u) != 0u) { c = detail_look(uv, c); }
         // the edge smoothing (option bit 0) now also when the picture is bigger than the window: the reduction averages what each window
         // pixel covers, but the stairs of the picture itself stayed
         if ((blit.options & 1u) != 0u) { c = edge_aa(uv, c); }
@@ -336,8 +344,18 @@ fn fs(in: VertexOut) -> @location(0) vec4<f32> {
     if ((blit.options & 0x1000000u) != 0u) {
         if ((blit.options & 0x4000000u) != 0u) { uv.y = 2.0 / 39.0 + uv.y * (35.0 / 39.0); } else { uv.y = 2.5 / 26.0 + uv.y * (21.0 / 26.0); }
     }
+    if ((blit.options & NEAREST) != 0u) {
+        // Interpolation can put the centre just below a texel boundary
+        // (e.g. enlarging 2 to 3). Resolve ties within one float epsilon
+        // in UV space, keeping the actual UV for fractional viewports.
+        let source = vec2<f32>(f32(blit.width), f32(blit.height));
+        let p = uv * source;
+        let edge = round(p);
+        let at = vec2<i32>(select(p, edge, abs(p - edge) <= source * 0x1p-23));
+        return vec4<f32>(scene_texel(at.x, at.y), 1.0);
+    }
     var c = look_at(uv);
-    if ((blit.options & 8u) != 0u && (blit.blend & 3u) == 2u) { c = temporal(uv, c); }
+    if (EXTENDED_FILTERS && (blit.options & 8u) != 0u && (blit.blend & 3u) == 2u) { c = temporal(uv, c); }
     return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 

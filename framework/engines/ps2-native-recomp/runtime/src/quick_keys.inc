@@ -23,6 +23,17 @@ constexpr std::int64_t kGiveUpMs = 4000;         // a request the emulation has 
 
 std::atomic<unsigned> g_requests{0};
 std::atomic<std::int64_t> g_asked_at{0};         // when the oldest unanswered request was made
+// The load bit and its choice travel together. Only the last outstanding
+// load is served, and a later request cannot change a load already in progress.
+struct LoadChoice {
+    int back = 0;
+    bool named = false;  // even an empty name must never select the newest save
+    std::string name;
+    std::optional<std::string> identity;
+};
+std::mutex g_request_lock;
+int g_load_back = 0;  // staged by quick_load_pick for the next request
+LoadChoice g_pending_load;
 const Clock::time_point g_started = Clock::now();
 std::size_t g_size_hint = 48u << 20;             // size of the last state, so the next one does not grow its buffer step by step
 
@@ -41,6 +52,17 @@ void notice(int kind, const std::string &text) {
         g_notice_fresh = true;
     }
     std::fprintf(stderr, "[keys] %s\n", text.c_str());
+}
+
+void enqueue(unsigned bits, const char *message = nullptr, const std::string *name = nullptr,
+             std::optional<std::string> identity = std::nullopt) {
+    std::lock_guard<std::mutex> hold(g_request_lock);
+    if (bits & kLoad) {
+        g_pending_load = {g_load_back, name != nullptr, name ? *name : std::string{}, std::move(identity)};
+        g_load_back = 0;
+    }
+    if (message) notice(0, message);
+    if (g_requests.fetch_or(bits) == 0) g_asked_at.store(now_ms());
 }
 
 // ---- frame times, for the speed line of a report ----
@@ -122,10 +144,24 @@ bool write_whole(const fs::path &target, const void *data, std::size_t size, std
     return os::replace_file(os::utf8(target), data, size, &why);
 }
 
-bool read_whole(const fs::path &file, std::vector<std::uint8_t> &out) {
-    std::ifstream in(file, std::ios::binary);
-    if (!in) return false;
-    out.assign(std::istreambuf_iterator<char>(in), {});
+// A quick load stops the game. Size the buffer once using the open file,
+// then reject a short read or extra bytes if the file changed under us.
+bool read_whole(const fs::path &file, std::vector<std::uint8_t> &out, std::size_t minimum, std::size_t maximum) {
+    std::error_code error;
+    if (!fs::is_regular_file(fs::symlink_status(file, error))) return false;
+    std::ifstream in(file, std::ios::binary | std::ios::ate);
+    const std::streamoff end = in.tellg();
+    if (end < 0 || static_cast<std::uintmax_t>(end) < minimum || static_cast<std::uintmax_t>(end) > maximum) return false;
+    const auto size = static_cast<std::streamsize>(end);
+    if (size != end || !in.seekg(0)) return false;
+    std::vector<std::uint8_t> bytes;
+    try {
+        bytes.resize(static_cast<std::size_t>(size));
+    } catch (const std::exception &) {
+        return false;
+    }
+    if (!in.read(reinterpret_cast<char *>(bytes.data()), size) || in.peek() != std::char_traits<char>::eof() || in.bad()) return false;
+    out = std::move(bytes);
     return true;
 }
 
@@ -246,8 +282,8 @@ bool whole_state(std::vector<std::uint8_t> &bytes, const std::shared_ptr<state::
 Serialized serialize(state::Writer &w, std::string &why) {
     w.out.clear();
     w.later.reset();
-    w.out.reserve(w.can_wait ? kSpareBytes : g_size_hint);
     try {
+        w.out.reserve(w.can_wait ? kSpareBytes : g_size_hint);
         machine_state(w);
     } catch (const std::exception &e) {
         why = e.what();
@@ -624,36 +660,79 @@ void record_for_state(const fs::path &state_file, CardAt card_at) {
 
 // ---- the quick saves ----
 
-// Whether a quick save is of the disc in use (serial_from_args, system.cpp). One that does not say is. Each file is read once: the quick menu
-// asks at every picture it draws.
-bool of_this_disc(const fs::path &file, fs::file_time_type written) {
+// The largest graphics image is 8x on both axes (256 MiB). Allow another
+// 256 MiB for RAM, the unscaled copy, IOP and variable sections across versions.
+constexpr std::size_t kMinStateBytes = sizeof kStateMagic + sizeof kStateVersion + 8 + kRamSize;
+constexpr std::size_t kMaxStateBytes = 8u * 8 * gs::kMemorySize + (256u << 20);
+
+bool quick_name(const std::string &name) {
+    return name.size() > 12 && name.starts_with("quick_") && name.ends_with(".state") &&
+           name.find_first_of("/\\") == std::string::npos && name.find('\0') == std::string::npos;
+}
+
+// On iOS the save directory is shared with Files. A redirected directory
+// rejected by the picker must not receive writes or have its files pruned.
+bool quick_path_ok(const fs::path &dir) {
+#ifdef PS2_AOT_ONLY
+    for (const auto &part : {dir.parent_path(), dir}) {
+        std::error_code error;
+        const auto status = fs::symlink_status(part, error);
+        if (!fs::is_directory(status) && status.type() != fs::file_type::not_found) return false;
+    }
+#else
+    (void)dir;
+#endif
+    return true;
+}
+
+bool state_markers(const void *start, const void *end) {
+    constexpr char ee[8] = "ee", finish[8] = "end";
+    const auto *bytes = static_cast<const std::uint8_t *>(start);
+    std::uint32_t version = 0;
+    std::memcpy(&version, bytes + sizeof kStateMagic, sizeof version);
+    return !std::memcmp(bytes, kStateMagic, sizeof kStateMagic) && version >= 4 && version <= kStateVersion &&
+           !std::memcmp(bytes + sizeof kStateMagic + sizeof version, ee, sizeof ee) && !std::memcmp(end, finish, sizeof finish);
+}
+
+// The desktop quick menu asks at every picture. Pruning always rechecks the
+// file itself since replacing it can preserve both its name and timestamp.
+bool of_this_disc(const fs::path &file, fs::file_time_type written, bool pruning) {
     const std::string mine = pace::serial_of(g_options.program_path);
-    if (mine.empty()) return true;
     static std::mutex lock;
     static std::map<fs::path, std::pair<fs::file_time_type, std::string>> known;
     std::lock_guard<std::mutex> hold(lock);
     const auto [it, first] = known.try_emplace(file);
-    if (first || it->second.first != written) {
-        char args[128] = {};
-        std::ifstream in(file, std::ios::binary);
-        in.seekg(static_cast<std::streamoff>(kStateArgs));
-        in.read(args, sizeof args);
-        it->second = {written, serial_from_args(args, static_cast<std::size_t>(in.gcount()))};
+    if (pruning || first || it->second.first != written) {
+        char header[kStateArgs + 128], tail[8];
+        std::ifstream in(file, std::ios::binary | std::ios::ate);
+        const std::streamoff size = in.tellg();
+        if (size < static_cast<std::streamoff>(kMinStateBytes) || size > static_cast<std::streamoff>(kMaxStateBytes) ||
+            !in.seekg(0).read(header, sizeof header) || !in.seekg(-8, std::ios::end).read(tail, sizeof tail) ||
+            !state_markers(header, tail)) {
+            known.erase(it);
+            return false;
+        }
+        it->second = {written, serial_from_args(header + kStateArgs, 128)};
     }
-    return it->second.second.empty() || it->second.second == mine;
+    // A legacy save with no disc identifier may be loaded, but it cannot
+    // displace a save known to belong to the current disc.
+    return mine.empty() || it->second.second == mine || (!pruning && it->second.second.empty());
 }
 
 // quick_<date>_<time>_f<frame>.state, oldest first, the ones of this disc. By the time the file was written, not by its name: the clock of the PC goes back
 // an hour once a year, and the names of that hour would sort before the ones of the hour before.
-std::vector<fs::path> quick_states() {
+std::vector<fs::path> quick_states(bool pruning = false) {
     std::vector<std::pair<fs::file_time_type, fs::path>> found;
     std::error_code error;
-    for (fs::directory_iterator it(states_dir(), error), end; !error && it != end; it.increment(error)) {
+    const auto dir = states_dir();
+    if (!quick_path_ok(dir)) return {};
+    for (fs::directory_iterator it(dir, error), end; !error && it != end; it.increment(error)) {
         const std::string name = os::utf8(it->path().filename());
-        if (name.size() <= 12 || name.compare(0, 6, "quick_") != 0 || name.compare(name.size() - 6, 6, ".state") != 0) continue;
+        if (!quick_name(name)) continue;
         std::error_code time_error;
+        if (!fs::is_regular_file(it->symlink_status(time_error))) continue;
         const fs::file_time_type written = fs::last_write_time(it->path(), time_error);
-        if (of_this_disc(it->path(), written)) found.emplace_back(written, it->path());
+        if (!time_error && of_this_disc(it->path(), written, pruning)) found.emplace_back(written, it->path());
     }
     std::sort(found.begin(), found.end());
     std::vector<fs::path> paths;
@@ -664,10 +743,12 @@ std::vector<fs::path> quick_states() {
 // keeps the newest kKeepQuick quick saves; each one's card copy goes with it. Also clears the half-written files that a run which
 // was ended in the middle of a write left behind (this runs on the writing thread, so none of them is being written now).
 void prune() {
-    std::vector<fs::path> all = quick_states();
+    const auto dir = states_dir();
+    if (!quick_path_ok(dir)) return;
+    std::vector<fs::path> all = quick_states(true);
     std::error_code error;
     for (std::size_t i = 0; i + kKeepQuick < all.size(); ++i) {
-        fs::remove(all[i], error);
+        if (!fs::remove(all[i], error)) continue;
         fs::remove(with_suffix(all[i], ".ps2"), error);
         fs::remove(with_suffix(all[i], ".thumb"), error);
         fs::remove(with_suffix(all[i], ".inputs"), error);
@@ -675,10 +756,11 @@ void prune() {
         fs::remove(with_suffix(all[i], ".inputs.ps2"), error);
         fs::remove(with_suffix(all[i], ".prev.inputs.ps2"), error);
     }
-    for (fs::directory_iterator it(states_dir(), error), end; !error && it != end; it.increment(error)) {
+    for (fs::directory_iterator it(dir, error), end; !error && it != end; it.increment(error)) {
         const std::string name = os::utf8(it->path().filename());
         std::error_code remove_error;
-        if (name.size() > 4 && name.compare(0, 6, "quick_") == 0 && name.compare(name.size() - 4, 4, ".tmp") == 0) fs::remove(it->path(), remove_error);
+        if (name.starts_with("quick_") && (name.ends_with(".state.tmp") || name.ends_with(".state.ps2.tmp") ||
+            name.ends_with(".state.thumb.tmp")) && fs::is_regular_file(it->symlink_status(remove_error))) fs::remove(it->path(), remove_error);
     }
 }
 
@@ -689,15 +771,58 @@ std::string unique_name(const fs::path &dir, const std::string &name) {
     return candidate;
 }
 
+// A picker can stay open while Files edits or replaces a save, even preserving
+// its name and modification time. Inspect and read the same open file. Access
+// time is deliberately excluded since reading a preview can change it.
+std::string selected_state(const std::string &name, const std::string &expected = {}, std::vector<std::uint8_t> *data = nullptr) {
+#if defined(__APPLE__) || defined(__linux__)
+    if (!quick_name(name)) return {};
+    struct File {
+        int fd;
+        ~File() { if (fd >= 0) ::close(fd); }
+    };
+    constexpr int directory = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
+    File saves{::open(states_dir().parent_path().c_str(), directory)};
+    if (saves.fd < 0) return {};
+    File states{::openat(saves.fd, "states", directory)};
+    if (states.fd < 0) return {};
+    File file{::openat(states.fd, name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)};
+    struct stat info{};
+    if (file.fd < 0 || ::fstat(file.fd, &info) || !S_ISREG(info.st_mode) ||
+        info.st_size < static_cast<off_t>(kMinStateBytes) || info.st_size > static_cast<off_t>(kMaxStateBytes)) return {};
+    const auto identity = [](const struct stat &s) {
+#ifdef __APPLE__
+        const auto changed = s.st_ctimespec, written = s.st_mtimespec;
+#else
+        const auto changed = s.st_ctim, written = s.st_mtim;
+#endif
+        return std::to_string(s.st_dev) + ":" + std::to_string(s.st_ino) + ":" + std::to_string(s.st_size) + ":" +
+               std::to_string(changed.tv_sec) + ":" + std::to_string(changed.tv_nsec) + ":" +
+               std::to_string(written.tv_sec) + ":" + std::to_string(written.tv_nsec);
+    };
+    const std::string token = identity(info);
+    if (!data) return token;
+    if (token != expected) return {};
+    try {
+        data->resize(static_cast<std::size_t>(info.st_size));
+    } catch (const std::exception &) {
+        return {};
+    }
+    if (::pread(file.fd, data->data(), data->size(), 0) != info.st_size ||
+        ::fstat(file.fd, &info) || identity(info) != token ||
+        ::fstatat(states.fd, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) || !S_ISREG(info.st_mode) || identity(info) != token) return {};
+    return token;
+#else
+    // This picker requires descriptor-relative, no-follow file access.
+    (void)name; (void)expected; (void)data;
+    return {};
+#endif
+}
+
 // A state file that machine_state can read: right magic and version at the start, the "end" tag at the end. Checked before a load
 // that replaces a running machine, since a file that fails half way would leave nothing to go on with.
 bool looks_like_state(const std::vector<std::uint8_t> &data) {
-    if (data.size() < 12 + 8 + kRamSize || std::memcmp(data.data(), kStateMagic, sizeof kStateMagic) != 0) return false;
-    std::uint32_t version = 0;
-    std::memcpy(&version, data.data() + sizeof kStateMagic, sizeof version);
-    static const char kEnd[8] = {'e', 'n', 'd', 0, 0, 0, 0, 0};
-    // 4: before the HLE replies; every version machine_state() can load is accepted, so quick saves made before an update still load
-    return version >= 4 && version <= kStateVersion && std::memcmp(data.data() + data.size() - 8, kEnd, 8) == 0;
+    return data.size() >= kMinStateBytes && state_markers(data.data(), data.data() + data.size() - 8);
 }
 
 // A state does not hold the memory card, so a quick save has a copy of the card beside it (<state>.ps2). Loading a state never
@@ -707,7 +832,8 @@ std::string card_note(const fs::path &state_file) {
     if (g_options.memcard_path.empty()) return {};
     const fs::path copy = with_suffix(state_file, ".ps2");
     std::vector<std::uint8_t> saved, current;
-    const bool both = read_whole(copy, saved) && memory_card_image(current, true);
+    constexpr std::size_t card_bytes = 16384u * 528;  // sio2.cpp: 512 bytes and 16 spare per page
+    const bool both = read_whole(copy, saved, card_bytes, card_bytes) && memory_card_image(current, true);
     if (both && saved == current && !memory_card_shared()) return {};
     // The state has what the game's card driver remembered of the card. With another card than then (a save made since, above all) the
     // game would take a slot with a save for an empty one and save over it without a word, so the driver has to read the card again.
@@ -755,8 +881,12 @@ std::vector<std::uint8_t> make_thumb(const std::vector<std::uint32_t> &pixels, s
     return out;
 }
 
-void save() {
+void save(const std::string &stem) {
     const fs::path dir = states_dir();
+    if (!quick_path_ok(dir)) {
+        notice(4, "Could not save. Check the quick save folder.");
+        return;
+    }
     std::error_code error;
     fs::create_directories(dir, error);
     if (error) {
@@ -778,9 +908,9 @@ void save() {
     case Serialized::done: break;
     }
     g_tries[0] = 0;
-    const std::string name = unique_name(dir, "quick_" + stamp() + "_" + frame_text());
+    const std::string name = unique_name(dir, stem);
     std::vector<std::uint8_t> card;
-    const bool has_card = memory_card_image(card, true);
+    const bool copy_card = memory_card_image(card, true) || !g_options.memcard_path.empty();
     const fs::path file = dir / (name + ".state");
     record_for_state(file, CardAt::state);  // the pad recording of the time after this save; its card is the copy beside the save
     // without a drawing thread this thread draws: the picture is taken here, now (with one, the writing thread waits for it below)
@@ -791,7 +921,7 @@ void save() {
         g_shot_wanted = false;
         if (!gs::display(shot, shot_w, shot_h)) shot.clear();
     }
-    worker().post([file, bytes = std::move(w.out), later = std::move(w.later), card = std::move(card), has_card, shot = std::move(shot), shot_w, shot_h, shot_here]() mutable {
+    worker().post([file, bytes = std::move(w.out), later = std::move(w.later), card = std::move(card), copy_card, shot = std::move(shot), shot_w, shot_h, shot_here]() mutable {
         std::string why;
         if (!whole_state(bytes, later)) {
             notice(4, "Could not save (F5): the graphics memory did not come");
@@ -802,7 +932,13 @@ void save() {
             notice(4, "Could not save (F5): " + why);
             return;
         }
-        if (has_card && !write_whole(with_suffix(file, ".ps2"), card.data(), card.size(), why)) std::fprintf(stderr, "[keys] the card copy was not written: %s\n", why.c_str());
+        // Keep the usable state, but never retire an older backup on a
+        // partial save. A session with no card configured needs no copy.
+        if (copy_card && (card.empty() || !write_whole(with_suffix(file, ".ps2"), card.data(), card.size(), why))) {
+            std::fprintf(stderr, "[keys] the card copy was not written: %s\n", card.empty() ? "card unavailable" : why.c_str());
+            notice(4, "Quick save created. Memory card backup failed. Check free space.");
+            return;
+        }
         if ((shot_here || wait_picture(shot, shot_w, shot_h, 1500)) && !shot.empty() && shot_w && shot_h && shot.size() >= static_cast<std::size_t>(shot_w) * shot_h) {
             const std::vector<std::uint8_t> thumb = make_thumb(shot, shot_w, shot_h);
             if (!write_whole(with_suffix(file, ".thumb"), thumb.data(), thumb.size(), why)) std::fprintf(stderr, "[keys] the quick save's picture was not written: %s\n", why.c_str());
@@ -813,35 +949,64 @@ void save() {
     });
 }
 
-std::atomic<int> g_load_back{0};  // quick_load_pick: which quick save the next load takes, counted back from the newest
-
 // The window thread plays the audio queue, which still holds the sound from before the load; it clears it when it sees the notice.
-void load() {
-    worker().drain(10000);  // a save made a moment ago must be in the folder
+void load(const LoadChoice &choice) {
+    if (!worker().drain(10000)) {
+        notice(4, "A quick save is still being written. Try loading again.");
+        return;
+    }
     const std::vector<fs::path> all = quick_states();
-    if (all.empty()) {
+    fs::path file;
+    if (choice.named) {
+        // Resolve only from this disc's freshly enumerated files. A save may
+        // have finished, been pruned or been moved since the menu opened.
+        const auto match = std::find_if(all.begin(), all.end(), [&](const fs::path &path) {
+            return os::utf8(path.filename()) == choice.name;
+        });
+        if (match == all.end()) {
+            notice(4, "That quick save is no longer available.");
+            return;
+        }
+        file = *match;
+    } else if (all.empty()) {
         notice(4, "No quick save yet. Press F5 to make one.");
         return;
+    } else {
+        const std::size_t back = std::min<std::size_t>(static_cast<std::size_t>(choice.back), all.size() - 1);
+        file = all[all.size() - 1 - back];
+        if (back) std::fprintf(stderr, "[state] quick load of an older save (%zu back): %s\n", back, os::utf8(file.filename()).c_str());
     }
-    const std::size_t back = std::min<std::size_t>(static_cast<std::size_t>(std::max(0, g_load_back.exchange(0))), all.size() - 1);
-    const fs::path file = all[all.size() - 1 - back];
-    if (back) std::fprintf(stderr, "[state] quick load of an older save (%zu back): %s\n", back, os::utf8(file.filename()).c_str());
     std::vector<std::uint8_t> data;
-    if (!read_whole(file, data) || !looks_like_state(data)) {
-        notice(4, "The newest quick save cannot be used: " + os::utf8(file.filename()));
+    if (choice.identity && selected_state(choice.name, *choice.identity, &data).empty()) {
+        notice(4, "That quick save changed or is no longer available. Choose it again.");
         return;
     }
-    // What the machine is now, so a load that fails half way (a bug, not a damaged file: that was checked above) can be undone.
+    if ((!choice.identity && !read_whole(file, data, kMinStateBytes, kMaxStateBytes)) || !looks_like_state(data)) {
+        notice(4, choice.named ? "That quick save cannot be used." : "The newest quick save cannot be used: " + os::utf8(file.filename()));
+        return;
+    }
+    // Files can replace a save without changing its timestamp. Verify the
+    // bytes actually read as well as the serial cached for the menu.
+    const std::string from = serial_from_args(reinterpret_cast<const char *>(data.data()) + kStateArgs, 128);
+    const std::string mine = pace::serial_of(g_options.program_path);
+    if (!from.empty() && !mine.empty() && from != mine) {
+        notice(4, "That quick save belongs to another disc.");
+        return;
+    }
+    // The file header cannot prove every section is intact. Take a rollback
+    // snapshot before the reader changes any of the running machine.
     state::Writer before;
     std::string why;
-    if (serialize(before, why) != Serialized::done) before.out.clear();
+    if (serialize(before, why) != Serialized::done) {
+        notice(4, "Could not preserve current progress. Try loading again.");
+        return;
+    }
     try {
         state::Reader r(data.data(), data.size());
         machine_state(r);
     } catch (const std::exception &e) {
         std::fprintf(stderr, "[state] quick load failed: %s\n", e.what());
         try {
-            if (before.out.empty()) throw std::runtime_error("nothing to go back to");
             state::Reader back(before.out.data(), before.out.size());
             machine_state(back);
             notice(4, "Could not load the quick save; the game goes on where it was");
@@ -1116,9 +1281,8 @@ void report(bool emergency) {
 #ifndef __EMSCRIPTEN__
         rec_writer().wait();  // the file is read back just below
 #endif
-        std::vector<std::uint8_t> bytes;
-        if (read_whole(g_rec.path, bytes)) {
-            inputs.assign(bytes.begin(), bytes.end());
+        if (std::ifstream recording(g_rec.path, std::ios::binary); recording) {
+            inputs.assign(std::istreambuf_iterator<char>(recording), {});
             inputs += "e " + std::to_string(g_rec.last_frame) + "\n";
             inputs_state = g_rec.state;
             inputs_card = with_suffix(g_rec.path, ".ps2");  // the recording's own card copy, if it has one (header line "card file")
@@ -1192,7 +1356,7 @@ bool vblank_tick() {
     static bool boot_asked = false;   // the power-on picture, at the first frame of a run from power-on (not one begun from a save state)
     if (!boot_asked) {
         boot_asked = true;
-        if (!g_resumed && g_options.load_state_path.empty() && os::env("PS2_RESTART") != "0" && g_requests.fetch_or(kBoot) == 0) g_asked_at.store(now_ms());
+        if (!g_resumed && g_options.load_state_path.empty() && os::env("PS2_RESTART") != "0") enqueue(kBoot);
     }
     for (TestKey &k : test_keys())
         if (!k.done && k.frame == g_frames) {
@@ -1209,7 +1373,7 @@ bool vblank_tick() {
                 }
                 g_shot_wanted = true;
             }
-            if (g_requests.fetch_or(k.bits) == 0) g_asked_at.store(now_ms());
+            enqueue(k.bits);
         }
     return g_requests.load(std::memory_order_relaxed) != 0;
 }
@@ -1284,12 +1448,19 @@ void restart() {
 
 // on the emulation thread, at the safe point
 void service() {
-    const unsigned want = g_requests.exchange(0);
-    if (!want) return;
+    unsigned want;
+    LoadChoice choice;
+    {
+        std::lock_guard<std::mutex> hold(g_request_lock);
+        want = g_requests.exchange(0);
+        if (!want) return;
+        choice = std::move(g_pending_load);
+        g_pending_load = {};
+    }
     const auto start = Clock::now();
     if (want & kReport) report(false);
-    if (want & kSave) save();
-    if (want & kLoad) load();
+    if (want & kSave) save("quick_" + stamp() + "_" + frame_text());
+    if (want & kLoad) load(choice);
     if (want & kRestart) restart();
     if (want & kBoot) take_boot_picture();
     std::fprintf(stderr, "[keys] the game stood still for %.0f ms\n", std::chrono::duration<double, std::milli>(Clock::now() - start).count());
@@ -1401,8 +1572,7 @@ void quick_request(QuickKey key) {
         }
         quick::g_shot_wanted = true;
     }
-    if (quick::g_requests.fetch_or(bit) == 0) quick::g_asked_at.store(quick::now_ms());
-    quick::notice(0, text);
+    quick::enqueue(bit, text);
 }
 
 bool quick_notice(QuickNotice &out) {
@@ -1422,12 +1592,17 @@ void quick_watchdog() {
     const bool stalled = last_call && now - last_call > 1000;
     last_call = now;
     if (!quick::g_requests.load(std::memory_order_relaxed)) return;
-    if (stalled) {
-        quick::g_asked_at.store(now);
-        return;
+    unsigned dropped;
+    {
+        std::lock_guard<std::mutex> hold(quick::g_request_lock);
+        if (stalled) {
+            quick::g_asked_at.store(now);
+            return;
+        }
+        if (now - quick::g_asked_at.load() < quick::kGiveUpMs) return;
+        dropped = quick::g_requests.exchange(0);
+        quick::g_pending_load = {};
     }
-    if (now - quick::g_asked_at.load() < quick::kGiveUpMs) return;
-    const unsigned dropped = quick::g_requests.exchange(0);
     if (dropped & quick::kReport) quick::report(true);
     if (dropped & (quick::kSave | quick::kLoad)) quick::notice(4, "The game does not answer; nothing was saved or loaded");
 }
@@ -1444,19 +1619,36 @@ std::vector<std::string> quick_state_names() {
     return names;
 }
 
-void quick_load_pick(int back) { quick::g_load_back.store(std::max(0, back)); }
+void quick_load_pick(int back) {
+    std::lock_guard<std::mutex> hold(quick::g_request_lock);
+    quick::g_load_back = std::max(0, back);
+}
+
+void quick_load_named(const std::string &name) {
+    quick::enqueue(quick::kLoad, "Loading quick save...", &name);
+}
+
+std::string quick_state_identity(const std::string &name) {
+    return quick::selected_state(name);
+}
+
+void quick_load_named(const std::string &name, const std::string &identity) {
+    quick::enqueue(quick::kLoad, "Loading quick save...", &name, identity);
+}
 
 bool quick_state_thumb(int back, std::vector<std::uint32_t> &rgba, int &width, int &height) {
     const std::vector<std::filesystem::path> all = quick::quick_states();
     if (back < 0 || static_cast<std::size_t>(back) >= all.size()) return false;
     std::vector<std::uint8_t> data;
-    if (!quick::read_whole(quick::with_suffix(all[all.size() - 1 - static_cast<std::size_t>(back)], ".thumb"), data) || data.size() < 16 ||
+    constexpr std::uint32_t max_side = 1024;
+    const auto file = quick::with_suffix(all[all.size() - 1 - static_cast<std::size_t>(back)], ".thumb");
+    if (!quick::read_whole(file, data, 16 + 4, 16 + max_side * max_side * 4) ||
         std::memcmp(data.data(), "PS2THMB1", 8) != 0)
         return false;
     std::uint32_t w = 0, h = 0;
     std::memcpy(&w, data.data() + 8, 4);
     std::memcpy(&h, data.data() + 12, 4);
-    if (!w || !h || w > 1024 || h > 1024 || data.size() < 16 + static_cast<std::size_t>(w) * h * 4) return false;
+    if (!w || !h || w > max_side || h > max_side || data.size() != 16 + static_cast<std::size_t>(w) * h * 4) return false;
     rgba.resize(static_cast<std::size_t>(w) * h);
     std::memcpy(rgba.data(), data.data() + 16, rgba.size() * 4);
     width = static_cast<int>(w);

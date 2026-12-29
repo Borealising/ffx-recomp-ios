@@ -12,3 +12,6 @@ host/stretch.cpp whitespace=cr-at-eol
 host/stretch.hpp whitespace=cr-at-eol
 recomp/codegen.cpp whitespace=cr-at-eol
 recomp/codegen.hpp whitespace=cr-at-eol
+runtime/include/ps2/state.hpp whitespace=cr-at-eol
+runtime/src/gs/gpu/gpu.hpp whitespace=cr-at-eol
+runtime/src/gs/queue.cpp whitespace=cr-at-eol

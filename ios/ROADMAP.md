@@ -1,6 +1,6 @@
 # FFX Recomp on iPad · 0.1
 
-The two main goals are a verified main-story playthrough on iPad and a clearer image with selectable 2× rendering. The [GitHub milestone](https://github.com/Borealising/ffx-recomp-ios/milestone/1) tracks progress. These are release goals. The 0.0.1 preview is for testing.
+The two main goals are a verified main-story playthrough on iPad and a clearer image with selectable 2× rendering. The [GitHub milestone](https://github.com/Borealising/ffx-recomp-ios/milestone/1) tracks progress. The 0.0.3 preview adds selectable upscalers, MetalFX Spatial and optional HD lettering to the resolution controls and quick save picker introduced in 0.0.2. The checks below remain the criteria for 0.1.
 
 | Goal | What needs to pass |
 | --- | --- |

@@ -81,7 +81,10 @@ bool attach_surface(const SurfaceTarget &target);
 void resize_surface(std::uint32_t width, std::uint32_t height);
 bool has_surface();
 bool present(const DisplaySource &src);
+// Render thread only. These are the internal dimensions before the window blit.
 std::uint32_t scale();
+void render_size(std::uint32_t &width, std::uint32_t &height);
+std::uint64_t surface_presents();
 void set_scale(std::uint32_t s);
 double busy_ms();
 void stats();

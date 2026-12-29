@@ -24,6 +24,10 @@
 #else
 #include <chrono>
 #include <thread>
+#if defined(__APPLE__) && defined(PS2_AOT_ONLY) && __has_include(<os/os_sync_wait_on_address.h>)
+#include <os/os_sync_wait_on_address.h>
+#define PS2_DARWIN_RING_WAIT
+#endif
 #endif
 
 namespace ps2::gs::queue {
@@ -66,7 +70,33 @@ void futex_wait(std::atomic<std::uint32_t> &word, std::uint32_t seen, int timeou
 }
 
 void futex_wake(std::atomic<std::uint32_t> &word) { WakeByAddressAll(&word); }
+#elif defined(PS2_DARWIN_RING_WAIT)
+// The VU and drawing threads need bounded waits even when no game work arrives.
+// Use Darwin's compare-and-wait so a publish can interrupt the timeout. Older
+// systems keep the short polling interval used without a timed wait primitive.
+void wait_ring(std::atomic<std::uint32_t> &word, std::uint32_t seen, std::chrono::nanoseconds timeout) {
+    static_assert(sizeof(word) == 4 && alignof(std::atomic<std::uint32_t>) >= 4 && std::atomic<std::uint32_t>::is_always_lock_free);
+    if (timeout.count() <= 0) return;
+    if (__builtin_available(iOS 17.4, macOS 14.4, *)) {
+        os_sync_wait_on_address_with_timeout(&word, seen, sizeof(word), OS_SYNC_WAIT_ON_ADDRESS_NONE,
+                                             OS_CLOCK_MACH_ABSOLUTE_TIME, static_cast<std::uint64_t>(timeout.count()));
+    } else {
+        std::this_thread::sleep_for(std::min(timeout, std::chrono::nanoseconds{1000000}));
+    }
+}
 #endif
+
+// Only posted_ and freed_ use timed waits. Completion counters still pair
+// std::atomic::wait with std::atomic::notify_all on Apple platforms.
+inline void notify_ring(std::atomic<std::uint32_t> &word) {
+#ifdef PS2_DARWIN_RING_WAIT
+    if (__builtin_available(iOS 17.4, macOS 14.4, *)) {
+        os_sync_wake_by_address_all(&word, sizeof(word), OS_SYNC_WAKE_BY_ADDRESS_NONE);
+        return;
+    }
+#endif
+    notify(word);
+}
 
 }
 
@@ -249,7 +279,7 @@ void Ring::publish(bool force) {
         if (consumer_waiting_.exchange(0)) {
             posted_.fetch_add(1);
             if (qs_on()) g_qs[this == &g_render ? 0 : 1].notifies.fetch_add(1, std::memory_order_relaxed);
-            notify(posted_);
+            notify_ring(posted_);
         }
     } else {
         wake_owed_ = false;
@@ -272,6 +302,8 @@ void Ring::wait_for_space(std::uint64_t until_tail) {
         emscripten_futex_wait(&freed_, seen, 1.0);
 #elif defined(__linux__) || defined(_WIN32)
         futex_wait(freed_, seen, 1);
+#elif defined(PS2_DARWIN_RING_WAIT)
+        wait_ring(freed_, seen, std::chrono::microseconds(100));
 #else
         (void)seen;
         std::this_thread::sleep_for(std::chrono::microseconds(100));
@@ -291,7 +323,7 @@ void Ring::flush() {
 void Ring::wake_producer() {
     if (producer_waiting_.exchange(0)) {
         freed_.fetch_add(1);
-        notify(freed_);
+        notify_ring(freed_);
     }
 }
 
@@ -352,14 +384,14 @@ void Ring::pop(const Header &header) {
 void Ring::wake() {
     const bool asleep = consumer_waiting_.exchange(0);
     posted_.fetch_add(1);
-    if (asleep) notify(posted_);
+    if (asleep) notify_ring(posted_);
 }
 
 // Looking for new work for a few microseconds before going to sleep: a sleep and the wake-up of the other thread are two system calls
 // (several microseconds each, 6000 to 15000 times a second between the vector-unit thread and the window thread in a fight), and the
 // next message is usually less than 20 microseconds away. PS2_SPIN_US=<n> sets how long. Measured on the laptop (docs/speed.md, lane cpu):
 // it does not make the game faster (60 fps is reached without it) and costs 3 to 5 % more processor time, so the default is 0 (off).
-static int spin_us() {
+[[maybe_unused]] static int spin_us() {
     static const int us = [] {
         const char *text = std::getenv("PS2_SPIN_US");
         return text ? std::atoi(text) : 0;
@@ -410,6 +442,8 @@ void Ring::wait_for_work(int timeout_ms) {
     } else {
         futex_wait(posted_, seen, timeout_ms);
     }
+#elif defined(PS2_DARWIN_RING_WAIT)
+    wait_ring(posted_, seen, std::chrono::milliseconds(timeout_ms));
 #else
     (void)seen;
     std::this_thread::sleep_for(std::chrono::milliseconds(std::min(timeout_ms, 1)));

@@ -1,6 +1,6 @@
 # FFX Recomp
 
-**iOS and iPadOS · 0.0.1 · Community test preview**
+**iOS and iPadOS · 0.0.3 · Community test preview**
 
 This fork of [Squall1904/ffx-recomp](https://github.com/Squall1904/ffx-recomp) brings FFX Recomp to iPad.
 Build a personal copy on an Apple silicon Mac from your own supported PS2 disc. The app runs on the
@@ -11,14 +11,16 @@ device using Metal, with touch controls and support for extended gamepads.
 ### Before you try it
 
 - **Source only.** You need Xcode, an iPad running iPadOS 17 or later and your own European or Japanese International PS2 ISO. Keep your app, disc, generated code and saves private. There is no public IPA.
-- **Early hardware testing.** The International edition launched on an iPad Pro with picture and sound. Quick Save and Quick Load passed a simulator check. Full progression, European editions and physical iPhones still need testing.
+- **Early hardware testing.** The International edition reached the opening dock on an iPad Pro at 2× and 3×. The same device loaded a copy of an earlier build’s quick save from the launch screen. A full playthrough, European editions and physical iPhones still need testing.
 - **Protect your progress.** Start with a test save. Back up the Saves folder in Files before changing builds. Deleting the app removes its local files.
-- **Picture quality.** This preview renders at 1×. The [0.1 plan](ios/ROADMAP.md) pairs a verified playthrough with selectable 2× internal resolution.
+- **Picture quality.** Start with **Auto** under **Internal resolution** on the start screen or in Pause. The **Upscaler** menu offers Crisp, Nearest, Bilinear, Bicubic, Bicubic + Sharpen and MetalFX Spatial on supported devices. **Text style** offers optional HD lettering. Output uses the display’s full pixel density and keeps the game’s 4:3 framing. [Picture settings](ios/README.md#picture-settings) explain the fixed scales up to 5×, filters and tradeoffs.
 
 ### Credits and permissions
 
 Based on [FFX Recomp 1.0.14](https://github.com/Squall1904/ffx-recomp/tree/f51f1276ef30a46b243b06ae59a7433a48999aab) by Squall1904
 and the [ps2-native-recomp engine](https://github.com/exoteric33/ps2-native-recomp) by Samir Nuri and exoteric33.
+The iOS port also uses the input timing change from [upstream 1.0.15](https://github.com/Squall1904/ffx-recomp/commit/248e4feac46218e59939d82d1c10a260c11ec2f3).
+The optional HD text uses the upstream [redrawn letters and numbers](games/SCES-50490/assets/letters/letters.LICENSE.txt) under the SIL Open Font License.
 The iOS preview has its own version number. Report mobile issues in **this fork**.
 
 The [upstream license](LICENSE) permits GitHub forks and personal, non-commercial builds with your own copy of the game.

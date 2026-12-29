@@ -1,17 +1,77 @@
 # FFX Recomp on iPad
 
-**0.0.1** · [Community test guide](TESTING.md) · [0.1 roadmap](ROADMAP.md) · [License](../LICENSE)
+**0.0.3** · [Community test guide](TESTING.md) · [0.1 roadmap](ROADMAP.md) · [License](../LICENSE)
 
-This experimental iOS front end uses the upstream PS2 runtime and your own disc. It targets Apple silicon Macs for the build and arm64 iOS or iPadOS 17 and later for play. The main game, vector programs and disc effects are translated on the Mac before signing. The device uses Metal through wgpu-native and needs no on-device compiler or JIT permission.
+This experimental iOS front end uses the upstream PS2 runtime and your own disc. It targets Apple silicon Macs for the build and arm64 iOS or iPadOS 17 and later for play. The main game, vector programs and disc effects are translated on the Mac before signing. The device runs that code without JIT permission. Metal still compiles graphics shaders.
 
-The install helper targets iPad. The Xcode target also includes iPhone, which still needs hardware testing. This preview uses native 1× rendering.
+The install helper targets iPad. The Xcode target also includes iPhone, which still needs hardware testing. The menus use [Apple’s Liquid Glass controls](https://developer.apple.com/videos/play/wwdc2025/284/) when built with the iOS 26 SDK or later and run on iOS or iPadOS 26 or later. Older systems use standard UIKit controls.
 
 ## If the app is already installed
 
-1. Open **FFX Recomp** and tap **Play**. When starting a new game, move up from Load Game if that option is highlighted.
-2. Use **Circle** to confirm on International or **Cross** on European releases. On an Xbox-style controller these are B and A respectively. Touch controls hide when an extended gamepad is detected. Tap Pause to show the touch controls alongside a controller.
-3. The two circles marked L and R are analog sticks. Drag past their edges for a full push. Double-tap and hold to press L3 or R3. The arrows are the directional pad. The top-center Pause button opens Quick Save, Quick Load and Resume.
-4. Save at in-game save points as well. Quick Load rewinds the running game. The memory card stays separate. To back up progress, close the app and copy the **Saves** folder in **Files → On My iPad → FFX Recomp**. Keep the memory card and quick saves together.
+1. Select an internal resolution, then tap **Play** to start normally. If Load Game is highlighted, move up to select New Game. **Load Quick Save** appears on the start screen when this disc has quick saves.
+2. Use **Circle** to confirm on International or **Cross** on European releases. On an Xbox-style controller these are B and A. The two circles marked L and R are analog sticks. Drag outside a circle for a full push. Double-tap and hold to press L3 or R3.
+3. Tap the top-center **Pause** button. **Quick Save** captures the session and resumes. **Quick Load** lists the 20 most recent quick saves for this disc, newest first. Tap a date, check the confirmation, then tap **Load** to rewind. A missing thumbnail does not prevent loading.
+4. Save at in-game save points too. Quick Load leaves the memory card unchanged. To back up progress, close the app and copy the entire **Saves** folder from **Files → On My iPad → FFX Recomp**. Keep the memory card and quick saves together.
+5. **Pause → Controls & Display** adjusts touch opacity and offers button haptics on supported devices. Touch controls hide when a gamepad connects. Use this page to show them alongside a gamepad or hide them while a hardware keyboard is connected. Disconnecting the last external input brings them back.
+
+### Keyboard shortcuts
+
+Connect a hardware keyboard and open **Pause → Controls & Display → Keyboard Shortcuts** for a reference. Press Escape in the game to pause or on the main pause page to resume.
+
+| Keys | Action |
+| --- | --- |
+| Arrows | Directional pad |
+| W A S D, I J K L | Left stick, right stick |
+| Z, X, C, V | Cross, Circle, Square, Triangle |
+| Q, E, 1, 3 | L1, R1, L2, R2 |
+| Return, Delete | Start, Select |
+
+## Picture settings
+
+The Metal surface follows the current window’s pixel dimensions at the display’s native scale. The game keeps its original aspect ratio. In portrait or a narrow window, part of the screen remains black.
+
+**Auto** is the starting choice when higher resolutions are available. It starts at 3× on an iPad that can offer 5× and at 2× on other supported devices. It can lower detail during sustained slowdowns or heat. After a minute at normal speed and temperature it tries a higher setting again, at most once per level per session. Select a number to keep a fixed resolution. The app remembers the selection.
+
+**Internal resolution** increases the number of samples used to draw 3D scenes. These examples use a 512 × 416 scene. Dimensions can change during play. Original textures and video retain their source detail.
+
+| Setting | Scene size | When to use it |
+| --- | --- | --- |
+| 1× | 512 × 416 | Original resolution, lowest graphics memory use |
+| 2× | 1024 × 832 | Clearer geometry with a moderate cost |
+| 3× | 1536 × 1248 | A sharper image on faster iPads |
+| 4× | 2048 × 1664 | Extra detail with a higher risk of slowdown |
+| 5× | 2560 × 2080 | Maximum detail for comparisons, with 400 MiB of render buffers alone |
+
+**Upscaler** controls how the scene fills the display. On an M2 iPad Pro, start with **2× and MetalFX Spatial** for steady pacing, or try **Auto and MetalFX Spatial** for more detail. You can change either setting in Pause and see the result when you resume.
+
+| Upscaler | Picture |
+| --- | --- |
+| Crisp | Blends pixel borders while keeping interiors clear. This is the original default. |
+| Nearest | Hard pixel edges. Smooth edges is always off. |
+| Bilinear | Smooth transitions, with softer text and fine lines. |
+| Bicubic | Catmull–Rom interpolation for fine detail without extra sharpening. |
+| Bicubic + Sharpen | The former **Sharpen picture** mode. May add halos around bright edges. |
+| MetalFX Spatial | Uses Apple’s spatial scaler on supported devices. Smooth edges stays on to prepare the input. |
+
+**Smooth edges** softens stair steps on diagonals. Switching out of Nearest or MetalFX restores your preference. Updating from 0.0.2 keeps your previous look. If larger buffers cannot be allocated, the game keeps the current resolution or starts at a lower setting. An interrupted enhanced startup resets to 1× on the next launch.
+
+[MetalFX Spatial](https://developer.apple.com/videos/play/wwdc2022/10103/) enlarges a completed picture. On a 2732 × 2048 iPad the 4:3 image occupies 2730 × 2048 pixels with a one-pixel margin on each side. A 2560 × 2080 scene at 5× is already taller than this area. If either dimension would need shrinking, or if the scaler cannot allocate its textures, the app uses Bilinear with smoothing and explains why in Pause. MetalFX resumes when the dimensions allow it. The choice is disabled on unsupported devices and the simulator.
+
+**Text style** offers **Original**, **HD** and **HD Slim** on the start screen. Select an HD style before Play to load the [upstream letter and number sheets](../games/SCES-50490/assets/letters/letters.LICENSE.txt) at 2× or higher. Once loaded, you can switch styles in Pause. At 1× or for unsupported glyphs the game draws its original text. Map names keep their original artwork. Selecting Original before launch avoids the extra memory use.
+
+Enable **Show performance** in **Controls & Display** to compare settings. The first line shows the current scale and scene size. The second shows game speed and Metal presentations per second. 100% is normal game speed. The renderer skips duplicate pictures, so 25 or 30 Hz can be normal even at 100%. The app redraws a paused picture when the window changes size or comes back to the foreground.
+
+### Update a previous iPad build
+
+Back up **Saves** first. Use the same source folder, work directory, team and bundle identifier. After updating the source, run these commands from the repository root.
+
+```sh
+python3 ios/build.py --app-only
+python3 ios/install.py --check
+python3 ios/install.py
+```
+
+The first command reuses the existing translation and rebuilds changed runtime and app sources. Use a full build if the translation tools or disc change. Keep the app installed throughout an update.
 
 ### Refresh a free Xcode install
 
@@ -23,16 +83,9 @@ If the app has expired, use the same procedure. Keep the project and its private
 
 Install Xcode with its iOS SDK, CMake 3.24 or later and Python 3.10 or later. Select Xcode for the command-line tools and complete its first launch. Use an Apple silicon Mac with enough disk space for several gigabytes of build files and any missing Apple components. The current iPad build uses about 230 MiB plus the original disc and saves on the device.
 
-Use the original European PS2 DVD image (SCES-50490 to SCES-50494) or the Japanese International release (SLPS-25088). The US release, remaster and compressed container formats are unsupported. The International profile starts the first questions in English. Japanese audio replacement, the desktop launcher, two-player mode and HD texture packs are outside this port.
+Use the original European PS2 DVD image (SCES-50490 to SCES-50494) or the Japanese International release (SLPS-25088). The US release, remaster and compressed container formats are unsupported. International starts the new-game prompts in English. The in-game language choice and existing saves still apply. Japanese audio replacement, the desktop launcher, two-player mode and HD texture packs are outside this port.
 
-To check out the preview, run these commands in Terminal. Keep this folder in place for future signing.
-
-```sh
-git clone --branch 0.0.1 --single-branch https://github.com/Borealising/ffx-recomp-ios.git
-cd ffx-recomp-ios
-```
-
-If you downloaded the source archive instead, extract it and open Terminal in the folder that contains `ios`. Replace the example path with your own image and run
+Start with [the fork’s source](https://github.com/Borealising/ffx-recomp-ios). Use a checkout or source archive whose `ios/VERSION` reads `0.0.3` for these features. Open Terminal in the folder containing `ios`, substitute the path to your own image and keep this folder in place for future signing.
 
 ```sh
 python3 ios/build.py "/path/to/your-own-disc.iso"
@@ -58,8 +111,6 @@ python3 ios/install.py
 
 4. If iPadOS blocks the first launch, trust your own development identity under **Settings → General → VPN & Device Management**.
 5. In Finder, select the iPad and use **Files → FFX Recomp** to copy the matching ISO. Alternatively, open the app and select **Choose ISO in Files**. External files are copied into the app, so allow space for that copy. A failed import leaves the previous disc and memory card intact.
-
-Use `python3 ios/build.py --app-only` after editing only the Apple front end. Re-run the full build after runtime or translator changes. Use the same original ISO and work directory.
 
 ### Where your information stays
 

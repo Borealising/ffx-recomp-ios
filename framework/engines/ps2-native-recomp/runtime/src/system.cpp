@@ -3,6 +3,9 @@
 #include "vif.hpp"
 #include "vu_micro.hpp"
 #include "gs/gs.hpp"
+#ifdef PS2_GPU
+#include "gs/gpu/gpu.hpp"
+#endif
 #include "gs/queue.hpp"
 #include "hw.hpp"
 #include "iop/iop.hpp"
@@ -35,7 +38,10 @@
 #include <algorithm>
 #if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 #include <atomic>
 #include <cctype>
@@ -54,6 +60,7 @@
 #include <deque>
 #include <initializer_list>
 #include <map>
+#include <optional>
 #include <set>
 #include <mutex>
 #include <algorithm>
@@ -325,6 +332,7 @@ void apply_presses() {
 }
 
 std::mutex g_pad_lock;
+std::atomic<std::uint64_t> g_pad_latches{0};
 PadSample g_pad_in[2];
 unsigned g_pad_dirty = 0;  // ports whose state the host changed since the last frame
 
@@ -346,6 +354,9 @@ void latch_pads() {
         pads[1] = g_pad_in[1];
         apply = g_pad_dirty;
         g_pad_dirty = 0;
+        // Count the snapshot under the same lock as the host's button write.
+        // The frame wait may occur on either side of this sample.
+        g_pad_latches.fetch_add(1, std::memory_order_relaxed);
     }
     quick::pads_hook(pads, apply);
     for (int p = 0; p < 2; ++p) {
@@ -1585,13 +1596,21 @@ void vblank() {
     report_load();
     time_frames();
     apply_presses();
-    latch_pads();
+    // FFX Recomp 1.0.15 samples after the host's frame wait. In particular,
+    // iOS may have spent the whole pause inside the callback below.
+#ifdef PS2_AOT_ONLY
+    static const bool pads_first = os::env("PS2_PADS_FIRST") == "1";
+#else
+    constexpr bool pads_first = true;
+#endif
+    if (pads_first) latch_pads();
     quick::frame_check();
     apply_patches(false);
     track_words();
     ee::live::frame_tick();   // code windows that settled are translated in the background, finished libraries come in here (docs/gvz.md)
     path1_vblank_fence();
     if (g_options.on_vblank) g_options.on_vblank();
+    if (!pads_first) latch_pads();
     path1_vblank_hand_on();
     iop::sio2::flush_cards();
     if (g_options.trace_iop_modules && g_frames % 25 == 0) std::fprintf(stderr, "[frame] %llu prims %llu\n", static_cast<unsigned long long>(g_frames), static_cast<unsigned long long>(gs::primitives_drawn()));
@@ -1704,6 +1723,17 @@ void set_button_icons(std::uint32_t layout) { g_button_icons.store(layout, std::
 std::uint32_t button_icons() { return g_button_icons.load(std::memory_order_relaxed); }
 void set_video_scale(std::uint32_t scale) { g_video_scale.store(scale, std::memory_order_relaxed); }
 std::uint32_t video_scale() { return g_video_scale.load(std::memory_order_relaxed); }
+VideoFrameSize video_frame_size() {
+    VideoFrameSize picture;
+#ifdef PS2_GPU
+    if (gs::gpu::mode() == gs::gpu::Mode::primary) {
+        picture.scale = gs::gpu::scale();
+        picture.surface_presents = gs::gpu::surface_presents();
+        gs::gpu::render_size(picture.width, picture.height);
+    }
+#endif
+    return picture;
+}
 
 namespace {
 
@@ -1808,7 +1838,7 @@ void machine_state(state::Stream &s) {
         s.pod(e.id);
         s.pod(e.at);
         if (s.loading()) e.action = event_action(e.id, e.at);
-    });
+    }, sizeof(Event::id) + sizeof(Event::at));
     kernel::state(s);
     hw::state(s);
     dmac::state(s);
@@ -1906,6 +1936,9 @@ std::string quick_folder(const char *) { return {}; }
 std::string quick_newest_state() { return {}; }
 std::vector<std::string> quick_state_names() { return {}; }
 void quick_load_pick(int) {}
+void quick_load_named(const std::string &) {}
+std::string quick_state_identity(const std::string &) { return {}; }
+void quick_load_named(const std::string &, const std::string &) {}
 bool quick_state_thumb(int, std::vector<std::uint32_t> &, int &, int &) { return false; }
 #endif
 
@@ -2450,12 +2483,14 @@ bool cheat_on(const std::string &) { return false; }
 #endif
 std::uint64_t primitives_drawn() { return gs::primitives_drawn(); }
 // The host's pad state waits in g_pad_in until the next frame (latch_pads); only the values that change mark a port as changed.
-void set_pad_buttons(std::uint16_t pressed, int pad) {
-    if (pad < 0 || pad > 1) return;
+std::uint64_t pad_latch_count() { return g_pad_latches.load(std::memory_order_relaxed); }
+std::uint64_t set_pad_buttons(std::uint16_t pressed, int pad) {
+    if (pad < 0 || pad > 1) return pad_latch_count();
     std::lock_guard<std::mutex> hold(g_pad_lock);
     pad_init();
     if (g_pad_in[pad].buttons != pressed) g_pad_dirty |= 1u << pad;
     g_pad_in[pad].buttons = pressed;
+    return pad_latch_count();
 }
 void set_pad_axis(int axis, std::uint8_t value, int pad) {
     if (pad < 0 || pad > 1 || axis < 0 || axis > 3) return;

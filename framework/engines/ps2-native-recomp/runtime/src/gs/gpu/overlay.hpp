@@ -11,9 +11,11 @@ namespace ps2::gs::gpu {
 
 // rgba: straight alpha, red in the low byte, `width` x `height`, its top left corner at x, y in window pixels. nullptr takes it away.
 void set_overlay(const std::uint32_t *rgba, std::uint32_t width, std::uint32_t height, std::uint32_t x, std::uint32_t y);
-// The last picture of the game once more, with the picture look of now and the overlay: for a game that waits (the menu is open) and
-// sends no new pictures. False when there is no window surface or no picture yet.
-bool present_again();
+// A foreground transition can lose the last drawable without resizing the window.
+void invalidate_picture();
+// Redraw the last picture while the game waits. Hosts that commit a resolution
+// change on resume can repaint the cached fields without applying that change.
+bool present_again(bool update_scale = true);
 // The gaps between presents (ms), as the screen gets them (gpu.cpp pace_present): present_gaps_seen() counts them, present_gap(i) is the
 // i-th; the last 256 are kept. The FPS box draws its line from these.
 std::uint64_t present_gaps_seen();

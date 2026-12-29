@@ -18,6 +18,7 @@ import zipfile
 
 IOS = Path(__file__).resolve().parent
 VERSION = (IOS / "VERSION").read_text().strip()
+BUILD_NUMBER = plistlib.loads((IOS / "Info.plist.in").read_bytes())["CFBundleVersion"]
 ROOT = IOS.parent
 ENGINE = ROOT / "framework/engines/ps2-native-recomp"
 GAME = ROOT / "games/SCES-50490"
@@ -109,6 +110,61 @@ def build(folder, jobs, *targets):
     run("cmake", "--build", folder, "--target", *targets, "--parallel", jobs)
 
 
+def check_cache(folder, source, *, signing=False):
+    """Return the CMake settings only for this checkout and build directory."""
+    cache = folder / "CMakeCache.txt"
+    if not cache.is_file():
+        if signing:
+            raise ValueError("Regenerate the device project and libraries with ios/build.py --app-only before installing.")
+        return {}
+    values = {}
+    for key, value in re.findall(r"^(\w+):\w+=(.*)$", cache.read_text(), re.MULTILINE):
+        if key in values:
+            raise ValueError(f"Ambiguous {folder.name} CMake cache. Restore the original cache before updating.")
+        values[key] = value
+    for key, expected in (("CMAKE_HOME_DIRECTORY", source), ("CMAKE_CACHEFILE_DIR", folder)):
+        if not Path(values.get(key, "")).is_absolute():
+            raise ValueError(f"Incomplete {folder.name} CMake cache. Restore the original cache before updating.")
+        if Path(values[key]).resolve() != expected.resolve():
+            raise ValueError(f"The {folder.name} CMake cache belongs to a different checkout or work directory. "
+                             "Use the original paths for an update. Keep bundle-id.txt and team.txt. "
+                             "For an independent test build, choose a new --work directory.")
+    if signing and source == IOS and values.get("CMAKE_PROJECT_VERSION") != VERSION:
+        raise ValueError(f"Build iOS version {VERSION} with ios/build.py before signing this update.")
+    return values
+
+
+def check_device_cache(work, source, *, signing=False):
+    """The signing project must link the same device libraries we rebuild."""
+    app = source == IOS
+    folder = work / ("ios-app" if app else "ios-check")
+    values = check_cache(folder, source, signing=signing)
+    if not values:
+        return values
+    gpu = work / "wgpu-ios"
+    if app:
+        expected = dict(FFX_DATA=work, FFX_LIBS=work / "ios-check", FFX_WGPU=gpu, CMAKE_GENERATOR="Xcode")
+    else:
+        expected = dict(PS2_GENERATED=work / "generated", PS2_EFFECTS=work / "effects",
+                        PS2_WGPU_DIR=gpu, PS2_AOT_ONLY="ON", CMAKE_BUILD_TYPE="Release",
+                        CMAKE_GENERATOR="Unix Makefiles")
+    sdk = Path(values.get("CMAKE_OSX_SYSROOT", "")).name
+    if (not re.fullmatch(r"iphoneos(?:(?:\d+(?:\.\d+)*)?\.sdk)?", sdk, re.I)
+            or values.get("CMAKE_OSX_ARCHITECTURES") != "arm64"
+            or any(values.get(k) != str(v) for k, v in expected.items())
+            or (app and not re.fullmatch(r"\d+\.\d+\.\d+", values.get("CMAKE_PROJECT_VERSION", "")))
+            or (not app and values.get("PS2_RUNTIME_LIB"))):
+        remedy = ("Restore the original bundle-id.txt before updating." if app and not signing
+                  else "Check the work directory and regenerate the project with ios/build.py --app-only.")
+        raise ValueError(f"The {folder.name} cache does not match this iPad build. {remedy}")
+    return values
+
+
+def check_version(info):
+    if info.get("CFBundleShortVersionString") != VERSION or info.get("CFBundleVersion") != BUILD_NUMBER:
+        raise ValueError(f"Expected iOS app version {VERSION} (build {BUILD_NUMBER}). Rebuild with ios/build.py.")
+
+
 def translate(work, image, jobs):
     print("Checking the disc and selecting the upstream translation profile", flush=True)
     disc = work / "disc"
@@ -165,17 +221,35 @@ def resources(work):
         run("xcrun", "swift", swift, png)
 
 
-def bundle_id(work, supplied):
+def bundle_id(work, supplied, *, target="ios", signing=False):
+    """Keep simulator overrides separate and never silently replace an installed app's identity."""
+    pattern = r"[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+"
+    if supplied is not None and not re.fullmatch(pattern, supplied):
+        raise ValueError("Invalid development bundle identifier")
+    if target == "sim":
+        cache = check_cache(work / "sim-app", IOS)
+        value = supplied or cache.get("FFX_BUNDLE_ID", f"dev.local.ffxrecomp.sim{uuid.uuid4().hex[:10]}")
+        if not re.fullmatch(pattern, value):
+            raise ValueError("Invalid simulator bundle identifier")
+        return value
+
     path = work / "bundle-id.txt"
-    if supplied:
-        if not re.fullmatch(r"[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+", supplied):
-            raise ValueError("Invalid development bundle identifier")
-        update(path, (supplied + "\n").encode())
-    if not path.exists():
-        update(path, f"dev.local.ffxrecomp.p{uuid.uuid4().hex[:10]}\n".encode())
-    value = path.read_text().strip()
-    if not re.fullmatch(r"[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+", value):
-        raise ValueError("Invalid saved bundle identifier")
+    saved = path.read_text().strip() if path.is_file() else None
+    # With an intact marker a normal build can regenerate stale link settings.
+    # Recovery and signing both require the full set of matching device paths.
+    cache = (check_device_cache(work, IOS, signing=signing) if signing or saved is None
+             else check_cache(work / "ios-app", IOS))
+    previous = cache.get("FFX_BUNDLE_ID", "") if cache else None
+    known = {v for v in (saved, previous, supplied) if v is not None}
+    if len(known) > 1 or any(not re.fullmatch(pattern, v) for v in known):
+        raise ValueError("The iPad bundle identifiers are invalid or disagree. Restore the original bundle-id.txt "
+                         "for an update. Use a new --work directory for a different app.")
+    prior = ("ios-app/FFXRecomp.xcodeproj", "ios-signed", "team.txt", "FFX-Recomp-unsigned.ipa")
+    if saved is None and previous is None and any((work / item).exists() for item in prior):
+        raise ValueError("Cannot verify the original iPad app identity. Restore bundle-id.txt or use a new --work directory.")
+    value = saved or previous or supplied or f"dev.local.ffxrecomp.p{uuid.uuid4().hex[:10]}"
+    if not signing and saved is None:
+        update(path, (value + "\n").encode())
     return value
 
 
@@ -183,8 +257,7 @@ def package(app, output):
     info = plistlib.loads((app / "Info.plist").read_bytes())
     if info.get("CFBundleSupportedPlatforms") != ["iPhoneOS"] or 2 not in info.get("UIDeviceFamily", []):
         raise ValueError("Expected a device build with iPad support")
-    if info.get("CFBundleShortVersionString") != VERSION:
-        raise ValueError(f"Expected iOS app version {VERSION}. Rebuild the Xcode project.")
+    check_version(info)
     if (app / "embedded.mobileprovision").exists():
         raise ValueError("Use the unsigned build when packaging")
     for name in ("FFXRecomp", "disc.json", "Blank.ps2", "Assets.car"):
@@ -213,7 +286,7 @@ def xcode(work, target, gpu, libs, manifest, args):
     project = folder / "FFXRecomp.xcodeproj"
     opts = ["-DCMAKE_SYSTEM_NAME=iOS", f"-DCMAKE_OSX_SYSROOT={sdk}", "-DCMAKE_OSX_ARCHITECTURES=arm64",
             "-DCMAKE_OSX_DEPLOYMENT_TARGET=17.0", f"-DFFX_DATA={work}", f"-DFFX_WGPU={gpu}",
-            f"-DFFX_LIBS={libs}", f"-DFFX_BUNDLE_ID={bundle_id(work, args.bundle_id)}",
+            f"-DFFX_LIBS={libs}", f"-DFFX_BUNDLE_ID={args.bundle_id}",
             "-DFFX_INTERNATIONAL=" + ("ON" if manifest["serial"] == INTERNATIONAL else "OFF")]
     if target == "ios":
         team = args.team
@@ -252,9 +325,9 @@ def main():
     p.add_argument("--target", choices=ARCHIVES, default="ios")
     p.add_argument("--jobs", type=int, default=min(5, os.cpu_count() or 2))
     p.add_argument("--team", help="development team for Xcode, stored locally")
-    p.add_argument("--bundle-id", help="unique identifier (generated and reused by default)")
+    p.add_argument("--bundle-id", help="unique identifier for a new build (use a separate --work to change iPad IDs)")
     p.add_argument("--project-only", action="store_true", help="generate the signing project without building the app")
-    p.add_argument("--app-only", action="store_true", help="reuse completed libraries after changing only UIKit files")
+    p.add_argument("--app-only", action="store_true", help="reuse the translated disc and rebuild changed libraries and app files")
     args = p.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         p.error("Use an Apple silicon Mac with Xcode")
@@ -269,30 +342,36 @@ def main():
     work = args.work.expanduser().resolve()
     if ROOT == work or ROOT in work.parents:
         p.error("Use a private directory outside the source repository")
+    target = args.target
+    libs = work / {"ios": "ios-check", "sim": "sim-engine", "mac": "mac-static"}[target]
+    check_cache(libs, ENGINE)
+    if args.app_only:
+        tables = ("disc.json", "generated/table.cpp", "generated/vu1_table.cpp", "effects/table.cpp")
+        if not all((work / path).is_file() for path in tables):
+            raise ValueError("Run a full build with the original ISO before using --app-only.")
+    else:
+        check_cache(work / "tools", ENGINE)
     os.umask(0o077)
     work.mkdir(parents=True, exist_ok=True)
+    if target != "mac":
+        args.bundle_id = bundle_id(work, args.bundle_id, target=target)
     os.chdir(work)
-    target = args.target
     gpu = wgpu(work, target)
-    libs = work / {"ios": "ios-check", "sim": "sim-engine", "mac": "mac-static"}[target]
-    if args.app_only:
-        manifest = json.loads((work / "disc.json").read_bytes())
-        if not all((libs / name).is_file() for name in ("libps2runtime.a", "libps2game.a", "libps2effects.a")):
-            raise ValueError("Build the libraries before using --app-only")
+    manifest = json.loads((work / "disc.json").read_bytes()) if args.app_only else translate(work, args.iso, args.jobs)
+    # --app-only skips translation. Changes to the runtime and its headers must
+    # still reach the linked app. CMake reuses unchanged native object files.
+    opts = ["-DCMAKE_BUILD_TYPE=Release", "-DPS2_AOT_ONLY=ON", f"-DPS2_WGPU_DIR={gpu}",
+            f"-DPS2_GENERATED={work / 'generated'}", f"-DPS2_EFFECTS={work / 'effects'}"]
+    if target == "mac":
+        opts += ["-DCMAKE_DISABLE_FIND_PACKAGE_SDL2=TRUE", "-DCMAKE_CXX_FLAGS_RELEASE=-O2 -DNDEBUG"]
     else:
-        manifest = translate(work, args.iso, args.jobs)
-        opts = ["-DCMAKE_BUILD_TYPE=Release", "-DPS2_AOT_ONLY=ON", f"-DPS2_WGPU_DIR={gpu}",
-                f"-DPS2_GENERATED={work / 'generated'}", f"-DPS2_EFFECTS={work / 'effects'}"]
-        if target == "mac":
-            opts += ["-DCMAKE_DISABLE_FIND_PACKAGE_SDL2=TRUE", "-DCMAKE_CXX_FLAGS_RELEASE=-O2 -DNDEBUG"]
-        else:
-            sdk = "iphoneos" if target == "ios" else "iphonesimulator"
-            opts += ["-DCMAKE_SYSTEM_NAME=iOS", f"-DCMAKE_OSX_SYSROOT={sdk}",
-                     "-DCMAKE_OSX_ARCHITECTURES=arm64", "-DCMAKE_OSX_DEPLOYMENT_TARGET=17.0"]
-            if target == "sim":
-                opts += ["-DCMAKE_CXX_FLAGS_RELEASE=-O1 -DNDEBUG"]
-        run("cmake", "-S", ENGINE, "-B", libs, "-G", "Unix Makefiles", *opts)
-        build(libs, args.jobs, "ps2run" if target == "mac" else "ffx_ios_libraries")
+        sdk = "iphoneos" if target == "ios" else "iphonesimulator"
+        opts += ["-DPS2_RUNTIME_LIB=", "-DCMAKE_SYSTEM_NAME=iOS", f"-DCMAKE_OSX_SYSROOT={sdk}",
+                 "-DCMAKE_OSX_ARCHITECTURES=arm64", "-DCMAKE_OSX_DEPLOYMENT_TARGET=17.0"]
+        if target == "sim":
+            opts += ["-DCMAKE_CXX_FLAGS_RELEASE=-O1 -DNDEBUG"]
+    run("cmake", "-S", ENGINE, "-B", libs, "-G", "Unix Makefiles", *opts)
+    build(libs, args.jobs, "ps2run" if target == "mac" else "ffx_ios_libraries")
     if target != "mac":
         xcode(work, target, gpu, libs, manifest, args)
 

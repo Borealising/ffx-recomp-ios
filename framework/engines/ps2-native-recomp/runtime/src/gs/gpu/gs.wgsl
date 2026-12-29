@@ -84,6 +84,18 @@ fn cross2(a: f32, b: f32, c: f32, d: f32) -> f32 {
     return a * b - c * d;
 }
 
+// At thirds and fifths a sample on an edge can be slightly off it. Fusing
+// opposite products then gives both triangles the same sign. Always evaluate
+// a shared edge in the same direction and negate when traversed backwards.
+// SCALE is a pipeline constant. Interpolation still uses cross2 unchanged.
+fn coverage_cross(a: f32, b: f32, c: f32, d: f32) -> f32 {
+    if (SCALE == 3u || SCALE == 5u) {
+        let reverse = select(a > c, d > b, a == c);
+        return select(cross2(a, b, c, d), -cross2(c, d, a, b), reverse);
+    }
+    return cross2(a, b, c, d);
+}
+
 fn sum2(a: f32, b: f32, w1: f32, w2: f32) -> f32 {
     if (EXPLICIT_FMA) {
         return fma(b, w2, a * w1);
@@ -2299,9 +2311,9 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             let fine = V_TRI_2D && !LAYER_ONLY && (data[p + 1u] & 0x800u) != 0u;
             let mx = select(px, px + 0.5 / f32(SCALE), fine);
             let my = select(py, py + 0.5 / f32(SCALE), fine);
-            let s0 = cross2(x1 - mx, y2 - my, x2 - mx, y1 - my) * inv;
-            let s1 = cross2(x2 - mx, y0 - my, x0 - mx, y2 - my) * inv;
-            let c2 = cross2(x0 - mx, y1 - my, x1 - mx, y0 - my) * inv;
+            let s0 = coverage_cross(x1 - mx, y2 - my, x2 - mx, y1 - my) * inv;
+            let s1 = coverage_cross(x2 - mx, y0 - my, x0 - mx, y2 - my) * inv;
+            let c2 = coverage_cross(x0 - mx, y1 - my, x1 - mx, y0 - my) * inv;
             let inclusive = data[p + 27u];
             // An edge that is exactly horizontal or vertical decides coverage at the console pixel's centre, as a sprite does
             // below: 2D pieces laid side by side for the console's grid (Digital Devil Saga's solar-noise dial is two
@@ -2321,9 +2333,9 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             let a0 = rect && (x1 == x2 || y1 == y2);
             let a1 = rect && (x2 == x0 || y2 == y0);
             let a2 = rect && (x0 == x1 || y0 == y1);
-            let ce0 = cross2(x1 - cx, y2 - cy, x2 - cx, y1 - cy) * inv;
-            let ce1 = cross2(x2 - cx, y0 - cy, x0 - cx, y2 - cy) * inv;
-            let ce2 = cross2(x0 - cx, y1 - cy, x1 - cx, y0 - cy) * inv;
+            let ce0 = coverage_cross(x1 - cx, y2 - cy, x2 - cx, y1 - cy) * inv;
+            let ce1 = coverage_cross(x2 - cx, y0 - cy, x0 - cx, y2 - cy) * inv;
+            let ce2 = coverage_cross(x0 - cx, y1 - cy, x1 - cx, y0 - cy) * inv;
             // Such a half covers a sample only when the console pixel's centre lies in the whole rectangle, i.e. the triangle's
             // bounding box (left and top inclusive, as the edge rule): the half's own two straight edges are only two of the
             // rectangle's four. Tested on those two alone, the half below a diagonal took the samples next to its far corner whose
@@ -2819,9 +2831,9 @@ fn may_cover(p: u32, px: f32, py: f32) -> bool {
         return true;
     }
     let inv = fat(p + 10u);
-    let s0 = cross2(x1 - px, y2 - py, x2 - px, y1 - py) * inv;
-    let s1 = cross2(x2 - px, y0 - py, x0 - px, y2 - py) * inv;
-    let c2 = cross2(x0 - px, y1 - py, x1 - px, y0 - py) * inv;
+    let s0 = coverage_cross(x1 - px, y2 - py, x2 - px, y1 - py) * inv;
+    let s1 = coverage_cross(x2 - px, y0 - py, x0 - px, y2 - py) * inv;
+    let c2 = coverage_cross(x0 - px, y1 - py, x1 - px, y0 - py) * inv;
     return s0 >= -0.001 && s1 >= -0.001 && c2 >= -0.001;
 }
 
@@ -3250,9 +3262,9 @@ fn raster_light(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation
             let inside = px >= lo.x && px < hi.x && py >= lo.y && py < hi.y;
             var qx = select(cx, px, inside);
             var qy = select(cy, py, inside);
-            let e0 = cross2(r1.z - qx, y2 - qy, x2 - qx, r1.w - qy) * inv;
-            let e1 = cross2(x2 - qx, r1.y - qy, r1.x - qx, y2 - qy) * inv;
-            let e2 = cross2(r1.x - qx, r1.w - qy, r1.z - qx, r1.y - qy) * inv;
+            let e0 = coverage_cross(r1.z - qx, y2 - qy, x2 - qx, r1.w - qy) * inv;
+            let e1 = coverage_cross(x2 - qx, r1.y - qy, r1.x - qx, y2 - qy) * inv;
+            let e2 = coverage_cross(r1.x - qx, r1.w - qy, r1.z - qx, r1.y - qy) * inv;
             if (!(r1.z == x2 || r1.w == y2 || edge_in(e0, r6.w & 1u)) || !(x2 == r1.x || y2 == r1.y || edge_in(e1, r6.w & 2u)) ||
                 !(r1.x == r1.z || r1.y == r1.w || edge_in(e2, r6.w & 4u))) {
                 continue;
@@ -3272,8 +3284,10 @@ fn raster_light(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation
             k1 = cross2(x2 - px, r1.y - py, r1.x - px, y2 - py);
             w0 = k0 * inv;
             w1 = k1 * inv;
-            let e2 = cross2(r1.x - px, r1.w - py, r1.z - px, r1.y - py) * inv;
-            if (!edge_in(w0, r6.w & 1u) || !edge_in(w1, r6.w & 2u) || !edge_in(e2, r6.w & 4u)) {
+            let e0 = coverage_cross(r1.z - px, y2 - py, x2 - px, r1.w - py) * inv;
+            let e1 = coverage_cross(x2 - px, r1.y - py, r1.x - px, y2 - py) * inv;
+            let e2 = coverage_cross(r1.x - px, r1.w - py, r1.z - px, r1.y - py) * inv;
+            if (!edge_in(e0, r6.w & 1u) || !edge_in(e1, r6.w & 2u) || !edge_in(e2, r6.w & 4u)) {
                 continue;
             }
         }

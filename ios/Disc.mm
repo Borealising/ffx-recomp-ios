@@ -157,7 +157,7 @@ static NSString *verificationToken(NSString *digest, const struct stat &info) {
                 }
                 if (chosen) problem = [self check:chosen importing:NO progress:progress];
             }
-            if (!problem && self.game) {
+            if (!problem && self.game && !getenv("FFX_TEST")) {
                 NSError *err;
                 [fm createDirectoryAtURL:self.saves withIntermediateDirectories:YES attributes:nil error:&err];
                 NSURL *card = [self.saves URLByAppendingPathComponent:@"ffx.ps2"];

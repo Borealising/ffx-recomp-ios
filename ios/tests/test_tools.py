@@ -4,9 +4,11 @@ import io
 import json
 from pathlib import Path
 import plistlib
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -54,7 +56,7 @@ class Packaging(unittest.TestCase):
         self.app.mkdir()
         self.output = root / "device.ipa"
         self.info = {"CFBundleSupportedPlatforms": ["iPhoneOS"], "UIDeviceFamily": [1, 2],
-                     "CFBundleShortVersionString": build.VERSION}
+                     "CFBundleShortVersionString": build.VERSION, "CFBundleVersion": build.BUILD_NUMBER}
         for file in ("FFXRecomp", "Assets.car", "Blank.ps2"):
             (self.app / file).write_bytes(b"test")
         (self.app / "disc.json").write_text(json.dumps({"serial":build.INTERNATIONAL}))
@@ -80,11 +82,19 @@ class Packaging(unittest.TestCase):
 
     def test_version(self):
         self.assertRegex(build.VERSION, r"^\d+\.\d+\.\d+$")
-        self.info["CFBundleShortVersionString"] = "stale"
-        self.plist()
-        with self.assertRaisesRegex(ValueError, "iOS app version"):
-            build.package(self.app, self.output)
-        self.assertFalse(self.output.exists())
+        self.assertRegex(build.BUILD_NUMBER, r"^[1-9]\d*$")
+        self.info["CFBundleIdentifier"] = "dev.test.app"
+        for key in ("CFBundleShortVersionString", "CFBundleVersion"):
+            with self.subTest(key=key), patch.object(install, "capture") as capture:
+                old, self.info[key] = self.info[key], "stale"
+                self.plist()
+                with self.assertRaisesRegex(ValueError, "iOS app version"):
+                    build.package(self.app, self.output)
+                with self.assertRaisesRegex(ValueError, "iOS app version"):
+                    install.check_profile(self.app, "team", "dev.test.app", "ipad")
+                capture.assert_not_called()
+                self.assertFalse(self.output.exists())
+                self.info[key] = old
 
     def test_sim_and_phone_only(self):
         for key, value in (("CFBundleSupportedPlatforms", ["iPhoneSimulator"]), ("UIDeviceFamily", [1])):
@@ -94,6 +104,174 @@ class Packaging(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build.package(self.app, self.output)
             self.info[key] = old
+
+
+class Update(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.work = Path(folder.name).resolve()
+
+    def device_cache(self, *, app=True, **overrides):
+        folder = self.work / ("ios-app" if app else "ios-check")
+        folder.mkdir(exist_ok=True)
+        values = dict(CMAKE_HOME_DIRECTORY=build.IOS if app else build.ENGINE,
+                      CMAKE_GENERATOR="Xcode" if app else "Unix Makefiles",
+                      CMAKE_CACHEFILE_DIR=folder, CMAKE_OSX_SYSROOT="iphoneos", CMAKE_OSX_ARCHITECTURES="arm64")
+        if app:
+            values.update(CMAKE_PROJECT_VERSION=build.VERSION, FFX_BUNDLE_ID="dev.test.original",
+                          FFX_DATA=self.work, FFX_LIBS=self.work / "ios-check", FFX_WGPU=self.work / "wgpu-ios")
+        else:
+            values.update(PS2_GENERATED=self.work / "generated", PS2_EFFECTS=self.work / "effects",
+                          PS2_WGPU_DIR=self.work / "wgpu-ios", PS2_AOT_ONLY="ON", CMAKE_BUILD_TYPE="Release")
+        values.update(overrides)
+        (folder / "CMakeCache.txt").write_text("".join(f"{k}:STRING={v}\n" for k, v in values.items() if v is not None))
+        return folder
+
+    def test_recover_identity_without_changing_an_existing_app(self):
+        marker = self.work / "bundle-id.txt"
+        self.device_cache(CMAKE_PROJECT_VERSION="0.0.1")
+        self.assertEqual(build.bundle_id(self.work, None), "dev.test.original")
+        self.assertEqual(marker.read_text().strip(), "dev.test.original")
+        self.assertEqual(build.bundle_id(self.work, "dev.test.sim", target="sim"), "dev.test.sim")
+        with self.assertRaisesRegex(ValueError, "new --work"):
+            build.bundle_id(self.work, "dev.test.different")
+        self.assertEqual(marker.read_text().strip(), "dev.test.original")
+        self.device_cache()
+        marker.write_text("dev.test.mismatch\n")
+        for signing in (False, True):
+            with self.assertRaisesRegex(ValueError, "disagree"):
+                build.bundle_id(self.work, None, signing=signing)
+        marker.unlink()
+        self.assertEqual(build.bundle_id(self.work, None, signing=True), "dev.test.original")
+        self.assertFalse(marker.exists())  # install --check is read-only
+
+    def test_no_new_identity_for_an_unverifiable_update(self):
+        marker = self.work / "bundle-id.txt"
+        self.assertEqual(build.bundle_id(self.work, "dev.test.sim", target="sim"), "dev.test.sim")
+        for change in (dict(CMAKE_HOME_DIRECTORY=None), dict(CMAKE_CACHEFILE_DIR=self.work),
+                       dict(CMAKE_GENERATOR=None), dict(CMAKE_PROJECT_VERSION=None),
+                       dict(CMAKE_OSX_SYSROOT="iphonesimulator"), dict(FFX_LIBS=self.work / "other"),
+                       dict(FFX_BUNDLE_ID=None), dict(FFX_BUNDLE_ID="bad/id")):
+            folder = self.device_cache(**change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                build.bundle_id(self.work, None)
+            self.assertFalse(marker.exists())
+        (folder / "CMakeCache.txt").unlink()
+        (folder / "FFXRecomp.xcodeproj").mkdir()
+        with self.assertRaisesRegex(ValueError, "Restore bundle-id.txt"):
+            build.bundle_id(self.work, None)
+        self.assertFalse(marker.exists())
+
+    def test_native_cache_must_match_work_and_device(self):
+        with self.assertRaisesRegex(ValueError, "Regenerate"):
+            build.check_device_cache(self.work, build.ENGINE, signing=True)
+        for change in (dict(CMAKE_OSX_SYSROOT="iPhoneSimulator26.0.sdk"), dict(PS2_AOT_ONLY="OFF"),
+                       dict(CMAKE_OSX_ARCHITECTURES="x86_64"), dict(CMAKE_GENERATOR="Xcode"),
+                       dict(PS2_RUNTIME_LIB="old.a"), dict(PS2_GENERATED=self.work / "other"),
+                       dict(CMAKE_BUILD_TYPE="Debug"), dict(PS2_EFFECTS=None)):
+            self.device_cache(app=False, **change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                build.check_device_cache(self.work, build.ENGINE, signing=True)
+        self.device_cache(app=False, CMAKE_OSX_SYSROOT="/SDKs/iPhoneOS26.0.sdk")
+        build.check_device_cache(self.work, build.ENGINE, signing=True)
+
+    def test_install_refreshes_native_archives_before_signing(self):
+        project = self.device_cache() / "FFXRecomp.xcodeproj"
+        project.mkdir()
+        (project / "project.pbxproj").touch()
+        libs = self.device_cache(app=False)
+        for name in ("libps2game.a", "libps2effects.a", "libps2runtime.a"):
+            (libs / name).touch()
+        gpu = self.work / "wgpu-ios/lib/libwgpu_native.a"
+        gpu.parent.mkdir(parents=True)
+        gpu.touch()
+        device = ipad()
+
+        def control(work, *args, **kwargs):
+            if args[0] == "list":
+                return {"devices": [device]}
+            return {"deviceProperties": {"developerModeStatus": "enabled"}}
+
+        argv = ["install.py", "--work", str(self.work), "--team", "AAAA000000"]
+        actions = Mock()
+        with (patch.object(install, "control", side_effect=control), patch.object(install.os, "umask"),
+              patch.object(install, "sign", actions.sign), patch.object(build, "run", actions.refresh),
+              patch.object(subprocess, "run", side_effect=AssertionError("unexpected subprocess")),
+              redirect_stdout(io.StringIO())):
+            with patch.object(sys, "argv", argv + ["--check"]):
+                install.main()
+            (libs / "CMakeCache.txt").unlink()
+            with patch.object(sys, "argv", argv), self.assertRaisesRegex(ValueError, "Regenerate"):
+                install.main()
+            self.device_cache(app=False)
+            self.assertFalse(actions.mock_calls)
+            for mode in ([], ["--sign-only"]):
+                actions.reset_mock()
+                with patch.object(sys, "argv", argv + mode):
+                    install.main()
+                self.assertEqual([c[0] for c in actions.mock_calls], ["refresh", "sign"])
+                actions.refresh.assert_called_once_with("cmake", "--build", libs, "--target",
+                                                        "ffx_ios_libraries", "--parallel", 2)
+                actions.sign.assert_called_once_with(self.work, project, device, "AAAA000000", "dev.test.original")
+            actions.reset_mock()
+            actions.refresh.side_effect = subprocess.CalledProcessError(1, "cmake")
+            with patch.object(sys, "argv", argv), self.assertRaisesRegex(ValueError, "device libraries"):
+                install.main()
+            actions.sign.assert_not_called()
+
+    def test_cache_paths_and_version(self):
+        cache = self.work / "CMakeCache.txt"
+        build.check_cache(self.work, build.IOS)
+        with self.assertRaisesRegex(ValueError, "Regenerate"):
+            build.check_cache(self.work, build.IOS, signing=True)
+        def write(source, destination, version):
+            cache.write_text(f"CMAKE_HOME_DIRECTORY:INTERNAL={source}\n"
+                             f"CMAKE_CACHEFILE_DIR:INTERNAL={destination}\n"
+                             f"CMAKE_PROJECT_VERSION:STATIC={version}\n")
+        write(build.IOS, self.work, "0.0.1")
+        build.check_cache(self.work, build.IOS)  # a rebuild can upgrade an older version
+        with self.assertRaisesRegex(ValueError, "before signing"):
+            build.check_cache(self.work, build.IOS, signing=True)
+        write(build.IOS, self.work, build.VERSION)
+        build.check_cache(self.work, build.IOS, signing=True)
+        for src, dst in ((build.ENGINE, self.work), (build.IOS, self.work / "original")):
+            write(src, dst, build.VERSION)
+            with self.assertRaisesRegex(ValueError, "different checkout"):
+                build.check_cache(self.work, build.IOS)
+
+    def test_app_only_refreshes_libraries_before_linking(self):
+        work = self.work / "test build"
+        work.mkdir()
+        (work / "disc.json").write_text(json.dumps({"serial": build.INTERNATIONAL}))
+        (self.work / "bundle-id.txt").write_text("dev.test.original")
+        (self.work / "team.txt").write_text("AAAA000000")
+        with (patch.object(sys, "argv", ["build.py", "--app-only", "--work", str(work), "--jobs", "2"]),
+              patch.object(build.platform, "system", return_value="Darwin"),
+              patch.object(build.platform, "machine", return_value="arm64"),
+              patch.object(build.os, "chdir"), patch.object(build.os, "umask"),
+              patch.object(build, "translate") as translate, patch.object(build, "wgpu", return_value=work / "gpu"),
+              patch.object(build, "run") as invoke, patch.object(build, "xcode") as link):
+            with self.assertRaisesRegex(ValueError, "full build"):
+                build.main()
+            invoke.assert_not_called()
+            link.assert_not_called()
+            for name in ("generated/table.cpp", "generated/vu1_table.cpp", "effects/table.cpp"):
+                (work / name).parent.mkdir(exist_ok=True)
+                (work / name).touch()
+            for name in ("libps2game.a", "libps2effects.a", "libps2runtime.a"):
+                (work / "ios-check").mkdir(exist_ok=True)
+                (work / "ios-check" / name).touch()
+            build.main()
+            translate.assert_not_called()
+            self.assertEqual(invoke.call_args_list[0].args[:5], ("cmake", "-S", build.ENGINE, "-B", work / "ios-check"))
+            invoke.assert_called_with("cmake", "--build", work / "ios-check", "--target", "ffx_ios_libraries",
+                                      "--parallel", 2)
+            link.assert_called_once()
+            self.assertEqual(link.call_args.args[:4], (work, "ios", work / "gpu", work / "ios-check"))
+        self.assertNotEqual(build.bundle_id(work, None), "dev.test.original")
+        self.assertEqual((self.work / "bundle-id.txt").read_text(), "dev.test.original")
+        self.assertEqual((self.work / "team.txt").read_text(), "AAAA000000")
 
 
 def ipad(name="test", transport="wired", reality="physical", paired=True):

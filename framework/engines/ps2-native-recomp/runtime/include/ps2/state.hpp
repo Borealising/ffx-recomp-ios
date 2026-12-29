@@ -36,6 +36,8 @@ public:
     std::uint32_t version() const { return version_; }
     virtual void bytes(void *data, std::size_t size) = 0;
     virtual Writer *writer() { return nullptr; }
+    // Other streams may not know their size. A Reader always knows it.
+    virtual std::size_t remaining() const { return SIZE_MAX; }
 
     template <typename T>
     void pod(T &v) {
@@ -58,9 +60,12 @@ public:
         if (loading() && std::memcmp(got, text, sizeof got) != 0) throw std::runtime_error(std::string("state section mismatch at ") + name);
     }
 
-    std::uint32_t count(std::size_t n) {
+    // Check the serialized width before allocating. Variable records can be
+    // smaller than their in-memory types, so use only their known minimum.
+    std::uint32_t count(std::size_t n, std::size_t width = 1) {
         std::uint32_t v = static_cast<std::uint32_t>(n);
         pod(v);
+        if (loading() && width && v > remaining() / width) throw std::runtime_error("state collection is truncated");
         return v;
     }
 
@@ -73,22 +78,27 @@ public:
     template <typename T>
     void vec(std::vector<T> &v) {
         static_assert(std::is_trivially_copyable_v<T>);
-        const std::uint32_t n = count(v.size());
+        const std::uint32_t n = count(v.size(), sizeof(T));
         if (loading()) v.resize(n);
         bytes(v.data(), static_cast<std::size_t>(n) * sizeof(T));
     }
 
     template <typename T, typename F>
-    void vec(std::vector<T> &v, F each) {
-        const std::uint32_t n = count(v.size());
-        if (loading()) v.assign(n, T{});
-        for (T &item : v) each(item);
+    void vec(std::vector<T> &v, F each, std::size_t minimum = 1) {
+        const std::uint32_t n = count(v.size(), minimum);
+        if (saving()) {
+            for (T &item : v) each(item);
+            return;
+        }
+        std::vector<T> items;
+        for (std::uint32_t i = 0; i < n; ++i) each(items.emplace_back());
+        v.swap(items);
     }
 
     template <typename T>
     void deque(std::deque<T> &d) {
         static_assert(std::is_trivially_copyable_v<T>);
-        const std::uint32_t n = count(d.size());
+        const std::uint32_t n = count(d.size(), sizeof(T));
         if (loading()) d.assign(n, T{});
         for (T &item : d) pod(item);
     }
@@ -96,14 +106,19 @@ public:
     template <typename T, typename F>
     void deque(std::deque<T> &d, F each) {
         const std::uint32_t n = count(d.size());
-        if (loading()) d.assign(n, T{});
-        for (T &item : d) each(item);
+        if (saving()) {
+            for (T &item : d) each(item);
+            return;
+        }
+        std::deque<T> items;
+        for (std::uint32_t i = 0; i < n; ++i) each(items.emplace_back());
+        d.swap(items);
     }
 
     template <typename T>
     void set(std::set<T> &s) {
         static_assert(std::is_trivially_copyable_v<T>);
-        const std::uint32_t n = count(s.size());
+        const std::uint32_t n = count(s.size(), sizeof(T));
         if (saving()) {
             for (T item : s) pod(item);
             return;
@@ -119,7 +134,7 @@ public:
     template <typename K, typename V, typename F>
     void map(std::map<K, V> &m, F each) {
         static_assert(std::is_trivially_copyable_v<K>);
-        const std::uint32_t n = count(m.size());
+        const std::uint32_t n = count(m.size(), sizeof(K));
         if (saving()) {
             for (auto &[k, v] : m) {
                 K key = k;
@@ -143,7 +158,7 @@ public:
 
     template <typename V, typename F>
     void string_map(std::map<std::string, V> &m, F each) {
-        const std::uint32_t n = count(m.size());
+        const std::uint32_t n = count(m.size(), sizeof(std::uint32_t));
         if (saving()) {
             for (auto &[k, v] : m) {
                 std::string key = k;
@@ -181,8 +196,9 @@ public:
 class Reader : public Stream {
 public:
     Reader(const std::uint8_t *data, std::size_t size) : Stream(false), at_(data), end_(data + size) {}
+    std::size_t remaining() const override { return static_cast<std::size_t>(end_ - at_); }
     void bytes(void *data, std::size_t size) override {
-        if (static_cast<std::size_t>(end_ - at_) < size) throw std::runtime_error("state file is truncated");
+        if (remaining() < size) throw std::runtime_error("state file is truncated");
         std::memcpy(data, at_, size);
         at_ += size;
     }
