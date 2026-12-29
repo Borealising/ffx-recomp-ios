@@ -2,8 +2,10 @@
 #include "hwdraw.hpp"
 #include "overlay.hpp"
 #include "spatial.hpp"
+#include "spatial_glyphs.hpp"
 #include "setup.hpp"
 #include "tiles.hpp"
+#include "ps2/aspect.hpp"
 #include "ps2/hitch.hpp"
 #include "ps2/memory.hpp"
 #include "ps2/os.hpp"
@@ -145,6 +147,7 @@ WGPUBuffer g_blit_params = nullptr;
 WGPUBuffer g_smaa_params = nullptr;
 std::uint32_t g_last_raw[8] = {};  // the last picture's blit words as present() made them, before SMAA (present_again)
 DisplaySource g_last_src = {};
+aspect::Mode g_shown_aspect = aspect::Mode::host;
 // The overlay (overlay.hpp): the quick menu's panel, drawn over the game's picture in the present pass with alpha blending. Its pixels
 // sit in a storage buffer like everything else here (no texture: the same code on every backend and in the browser build).
 struct Overlay {
@@ -6704,6 +6707,7 @@ struct LetterPicture : HoldsPng {
     std::uint32_t cached_dec = 0xFFFFFFFFu;
     std::uint64_t used = 0;
     std::vector<std::uint32_t> words;
+    spatial::Sheet native;
 };
 std::vector<LetterSheet> g_letter_sheets;
 // Cells of a sheet with a palette of 256 colours that are ours too: Final Fantasy X's damage numbers, ten of 12 x 16 texels side by side among its windows' pieces, a face and its shadow. The list has a
@@ -6733,7 +6737,53 @@ std::atomic<bool> g_letters_slim{os::env("PS2_HD_LETTERS") == "slim"};   // (PS2
 std::atomic<bool> g_letters_loaded{false};
 bool g_letters_only = false; // mobile editions have no texture packs to look up
 bool g_letters_slim_now = false;   // ... as this batch goes by it (flush_batch)
+namespace ink {
+bool requested() {
+    constexpr unsigned options = spatial::option | spatial::textOption;
+    return spatial::presenter.text && g_letters_only && g_scale >= 2 && g_scale <= 4 &&
+           (ps2::video_options() & options) == options && g_letters_shown.load(std::memory_order_relaxed);
+}
+// A palette change can produce many sheets. Count even superseded images
+// still in flight. Never evict a live sheet in the middle of a batch.
+std::vector<std::weak_ptr<const spatial::Atlas>> retained;
+template<typename Paint>
+void retain(LetterPicture &p, unsigned width, unsigned rows, Paint paint) {
+    if (p.native || !requested()) return;
+    constexpr std::size_t limit = (32u << 20) / sizeof(std::uint32_t);
+    const auto count = std::size_t(width) * (rows + 1);
+    if (!count || count > limit) return;
+    std::size_t total = count;
+    std::erase_if(retained, [&](auto &ref) {
+        if (auto sheet = ref.lock()) {
+            total += sheet->pixels.size();
+            return false;
+        }
+        return true;
+    });
+    while (total > limit) {
+        LetterPicture *oldest = nullptr;
+        for (auto &[key, image] : g_letter_pictures) {
+            if (image.used == g_submits || image.native.use_count() != 1) continue;
+            if (!oldest || image.used < oldest->used) oldest = &image;
+        }
+        if (!oldest) return;
+        total -= oldest->native->pixels.size();
+        oldest->native.reset();
+    }
+    auto sheet = std::make_shared<spatial::Atlas>();
+    sheet->width = width;
+    sheet->height = rows + 1;
+    if (p.words.size() == count) sheet->pixels.swap(p.words);
+    else paint(2u, sheet->pixels);
+    if (sheet->pixels.size() != count) return;
+    p.native = std::move(sheet);
+    retained.emplace_back(p.native);
+}
+void consider(const Batch &, std::uint32_t, std::uint32_t, std::size_t);
+void reset();
+} // namespace ink
 void forget_letter_pictures() {
+    ink::reset();
     // The override slots hold pointers into these maps, including incomplete uploads.
     override_forget_owner(3);
     override_forget_owner(4);
@@ -6944,23 +6994,11 @@ std::uint32_t resolve_letters(std::uint32_t *w, bool low, int kind = 0, std::uin
         if (filter == "1") w[0] |= 16384u;
         if (filter == "0") w[0] &= ~16384u;
     };
-    if (p.cached_dec != 0xFFFFFFFFu) {
-        p.used = g_submits;
-        reads();
-        return p.cached_dec;
-    }
-    const std::uint32_t shift = g_scale >= 3 ? 2 : 1, k = 1u << shift, pw = sheet.w * k, ph = (edge ? sheet.edge_rows : sheet.rows) * k;
-    const std::uint32_t *const from = kind == 2 ? sheet.pulled.data() : sheet.words.data() + (edge ? static_cast<std::size_t>(sheet.rows) * 4 * (sheet.w * 4) : 0);
-    const auto count = static_cast<std::uint32_t>(pw * (ph + 1));   // (and an empty row under them: a blend of the last row reads it)
-    if (p.placing == 0xFFFFFFFFu) {
-        if (!hd_send_room()) return 0xFFFFFFFFu;
-        p.placing = override_place(count, p, &p.cached_dec, &p.used, 3);
-        p.placed = 0;
-        if (p.placing == 0xFFFFFFFFu) return 0xFFFFFFFFu;
-    }
-    p.used = g_submits;
-    if (p.words.empty()) {
-        p.words.assign(count, colour & 0xFFFFFFu);
+    const auto paint = [&](std::uint32_t shift, std::vector<std::uint32_t> &pixels) {
+        const std::uint32_t k = 1u << shift, pw = sheet.w * k, ph = (edge ? sheet.edge_rows : sheet.rows) * k;
+        const std::uint32_t *const from = kind == 2 ? sheet.pulled.data() : sheet.words.data() + (edge ? static_cast<std::size_t>(sheet.rows) * 4 * (sheet.w * 4) : 0);
+        const auto count = static_cast<std::uint32_t>(pw * (ph + 1));   // (and an empty row under them: a blend of the last row reads it)
+        pixels.assign(count, colour & 0xFFFFFFu);
         const std::uint32_t at = low ? 0u : 8u;
         const auto read = [&](const std::uint32_t *rows, std::uint32_t x, std::uint32_t y) -> std::uint32_t {   // of the sheet's texels, or of four of them together
             if (shift == 2) return (rows[static_cast<std::size_t>(y) * pw + x] >> at) & 255u;
@@ -6976,7 +7014,7 @@ std::uint32_t resolve_letters(std::uint32_t *w, bool low, int kind = 0, std::uin
         for (std::uint32_t y = 0; y < ph; ++y)
             for (std::uint32_t x = 0; x < pw; ++x) {
                 const std::uint32_t m = mixed[shades ? read(shades, x, y) : 0u];
-                p.words[static_cast<std::size_t>(y) * pw + x] = (m & 0xFFFFFFu) | (((read(from, x, y) * (m >> 24) + 127) / 255) << 24);
+                pixels[static_cast<std::size_t>(y) * pw + x] = (m & 0xFFFFFFu) | (((read(from, x, y) * (m >> 24) + 127) / 255) << 24);
             }
         if (kind == 3) {   // under the letter, the part of its shadow that the shadow's box does not have: the first two texels of the cell, from the left and from above
             const std::uint32_t step = kShadowStep * k, cw = sheet.cell_w * k, ch = sheet.cell_h * k;
@@ -6987,7 +7025,7 @@ std::uint32_t resolve_letters(std::uint32_t *w, bool low, int kind = 0, std::uin
                     std::uint32_t under = 0;
                     for (std::uint32_t d = 1; d <= std::min({step, cx, cy}); ++d) under = std::max(under, read(from, x - d, y - d));
                     if (!under) continue;
-                    std::uint32_t &t = p.words[static_cast<std::size_t>(y) * pw + x];
+                    std::uint32_t &t = pixels[static_cast<std::size_t>(y) * pw + x];
                     const std::uint32_t over = t >> 24, below = (under * (dark >> 24) + 127) / 255 * (255u - read(from, x, y)) / 255, all = over + below;
                     if (!below) continue;
                     std::uint32_t out = std::min(all, 255u) << 24;
@@ -6995,10 +7033,27 @@ std::uint32_t resolve_letters(std::uint32_t *w, bool low, int kind = 0, std::uin
                     t = out;
                 }
         }
+    };
+    if (p.cached_dec != 0xFFFFFFFFu) {
+        p.used = g_submits;
+        ink::retain(p, sheet.w * 4, (edge ? sheet.edge_rows : sheet.rows) * 4, paint);
+        reads();
+        return p.cached_dec;
     }
+    const std::uint32_t shift = g_scale >= 3 ? 2 : 1;
+    const std::uint32_t count = (sheet.w << shift) * (((edge ? sheet.edge_rows : sheet.rows) << shift) + 1);
+    if (p.placing == 0xFFFFFFFFu) {
+        if (!hd_send_room()) return 0xFFFFFFFFu;
+        p.placing = override_place(count, p, &p.cached_dec, &p.used, 3);
+        p.placed = 0;
+        if (p.placing == 0xFFFFFFFFu) return 0xFFFFFFFFu;
+    }
+    p.used = g_submits;
+    if (p.words.empty()) paint(shift, p.words);
     if (!send_hd(p, p.words)) return 0xFFFFFFFFu;
     p.cached_dec = p.placing | (shift << 28);
     p.placing = 0xFFFFFFFFu;
+    ink::retain(p, sheet.w * 4, (edge ? sheet.edge_rows : sheet.rows) * 4, paint);
     p.words = {};
     ++g_hd_ready;
     if (g_pcsx_log) std::fprintf(stderr, "[gpu] HD letters: %s%s letters in %08x, %08x (%08x) (frame %llu)\n", kind == 2 ? "the shadows of the " : kind == 3 ? "with their shadows, " : "", edge ? "the borders of the" : low ? "first" : "second", colour, tone, convert_texel_1x(w, low ? 1 : 4), static_cast<unsigned long long>(ps2::frames_run()));
@@ -7255,17 +7310,10 @@ std::uint32_t resolve_cells(const std::uint32_t *w, std::size_t which) {
     }
     LetterPicture &p = g_letter_pictures[mix64(mix64(mix64(face, shade), which), 0x63656C6C73ull)];
     p.used = g_submits;
-    if (p.cached_dec != 0xFFFFFFFFu) return p.cached_dec;
-    const std::uint32_t shift = g_scale >= 3 ? 2 : 1, step = 4u >> shift, pw = (1u << s.tw) << shift, ph = (1u << s.th) << shift, from = 4u << s.tw;
-    const std::uint32_t count = pw * (ph + 1);
-    if (p.placing == 0xFFFFFFFFu) {
-        if (!hd_send_room()) return 0xFFFFFFFFu;
-        p.placing = override_place(count, p, &p.cached_dec, &p.used, 3);
-        p.placed = 0;
-        if (p.placing == 0xFFFFFFFFu) return 0xFFFFFFFFu;
-    }
-    if (p.words.empty()) {
-        p.words.assign(count, 0);
+    const auto paint = [&](std::uint32_t shift, std::vector<std::uint32_t> &pixels) {
+        const std::uint32_t step = 4u >> shift, pw = (1u << s.tw) << shift, ph = (1u << s.th) << shift, from = 4u << s.tw;
+        const std::uint32_t count = pw * (ph + 1);
+        pixels.assign(count, 0);
         for (std::uint32_t y = 0; y < ph; ++y)
             for (std::uint32_t x = 0; x < pw; ++x) {
                 std::uint32_t painted = 0, of_face = 0, share = 0;
@@ -7281,12 +7329,26 @@ std::uint32_t resolve_cells(const std::uint32_t *w, std::size_t which) {
                     if (c == 24) v = (v * painted + 127u) / 255u;
                     out |= v << c;
                 }
-                p.words[static_cast<std::size_t>(y) * pw + x] = out;
+                pixels[static_cast<std::size_t>(y) * pw + x] = out;
             }
+    };
+    if (p.cached_dec != 0xFFFFFFFFu) {
+        ink::retain(p, (4u << s.tw), (4u << s.th), paint);
+        return p.cached_dec;
     }
+    const std::uint32_t shift = g_scale >= 3 ? 2 : 1;
+    const std::uint32_t count = ((1u << s.tw) << shift) * (((1u << s.th) << shift) + 1);
+    if (p.placing == 0xFFFFFFFFu) {
+        if (!hd_send_room()) return 0xFFFFFFFFu;
+        p.placing = override_place(count, p, &p.cached_dec, &p.used, 3);
+        p.placed = 0;
+        if (p.placing == 0xFFFFFFFFu) return 0xFFFFFFFFu;
+    }
+    if (p.words.empty()) paint(shift, p.words);
     if (!send_hd(p, p.words)) return 0xFFFFFFFFu;
     p.cached_dec = p.placing | (shift << 28);
     p.placing = 0xFFFFFFFFu;
+    ink::retain(p, (4u << s.tw), (4u << s.th), paint);
     p.words = {};
     ++g_hd_ready;
     if (g_pcsx_log) std::fprintf(stderr, "[gpu] HD letters: the cells at %u, %u in %08x on %08x (frame %llu)\n", s.x, s.y, face, shade, static_cast<unsigned long long>(ps2::frames_run()));
@@ -8413,6 +8475,7 @@ void flush_batch() {
     }
     if (g_bench.capturing && hw::enabled()) hw::capture_batch(static_cast<std::uint32_t>(g_bench.subs.size()), static_cast<std::uint32_t>(g_commands.size()), b.prims.data(), prims, b.setups.data(), static_cast<std::uint32_t>(b.setups.size() / kSetupWords));
     const std::uint32_t groups = raster_groups(lists);
+    const std::size_t first_raster = g_commands.size();
     if (!job && !lists.strips && !g_split && !g_prim_keys_same && lists.tiles >= kGroupMinTiles && variants_on() && tile_groups_on() &&
         group_tiles(tile_offset, lists, variant)) {
         // one command per group of tiles (group_tiles): the batch's record, with the group's tiles (prm 3) listed at prm 10
@@ -8469,6 +8532,7 @@ void flush_batch() {
             rec[2] = 0x7FFF7FFFu;
             rec[3] = 0;
         }
+    if (spatial::presenter.text) ink::consider(b, prims, snapshot, first_raster);
     b.prims.commit();
     reset_batch();
 }
@@ -8877,12 +8941,16 @@ void pace_present(bool tick, std::chrono::steady_clock::time_point due) {
     g_gap_left = ms_since_start();
 }
 std::atomic<std::uint64_t> g_surface_presents{0};
+void count_present() {
+    g_surface_presents.fetch_add(1, std::memory_order_relaxed);
+    if (const auto notify = spatial::onPresent.load(std::memory_order_acquire)) notify();
+}
 void surface_present() {
     std::FILE *f = gaps_file();
     const double t = f ? ms_since_start() : 0;
     const auto from = std::chrono::steady_clock::now();
     if (wgpuSurfacePresent(g_surface) == WGPUStatus_Success)
-        g_surface_presents.fetch_add(1, std::memory_order_relaxed);
+        count_present();
     else
         invalidate_picture();
     note_screen_wait(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count());
@@ -9365,13 +9433,10 @@ const std::vector<std::uint32_t> &tables() {
 }  // namespace smaa
 
 // The blit's bind group: the scratch buffer, its parameters and SMAA's results (or a stand-in before SMAA is first used).
-void make_blit_group() {
-    if (!g_blit_layout || !g_blit_params || !g_scratch) return;
-    if (!smaa::dummy) smaa::dummy = make_buffer(16, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
-    if (g_blit_group) wgpuBindGroupRelease(g_blit_group);
+WGPUBindGroup blit_group_for(WGPUBuffer source) {
     WGPUBindGroupEntry be[3] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
     be[0].binding = 0;
-    be[0].buffer = g_scratch;
+    be[0].buffer = source;
     be[0].size = WGPU_WHOLE_SIZE;
     be[1].binding = 1;
     be[1].buffer = g_blit_params;
@@ -9383,7 +9448,13 @@ void make_blit_group() {
     bd.layout = g_blit_layout;
     bd.entryCount = 3;
     bd.entries = be;
-    g_blit_group = wgpuDeviceCreateBindGroup(g_device, &bd);
+    return wgpuDeviceCreateBindGroup(g_device, &bd);
+}
+void make_blit_group() {
+    if (!g_blit_layout || !g_blit_params || !g_scratch) return;
+    if (!smaa::dummy) smaa::dummy = make_buffer(16, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
+    if (g_blit_group) wgpuBindGroupRelease(g_blit_group);
+    g_blit_group = blit_group_for(g_scratch);
 }
 
 // The present pass's words from present()'s (`raw`, 8 words): with option bit 4 the picture and the last one become SMAA's results, and
@@ -9391,6 +9462,8 @@ void make_blit_group() {
 std::atomic<bool> g_detail{os::env("PS2_DETAIL") == "1"};   // set_detail (tests: PS2_DETAIL_TEST=1, F7; PS2_DETAIL=1 starts on)
 bool crop_film();   // (below, with picture_aspect)
 void fill_blit(const std::uint32_t raw[8], std::uint32_t out[16]) {
+    if (g_shown_aspect != aspect::Mode::host)
+        aspect::viewport.store(std::uint64_t(raw[5]) << 32 | raw[6], std::memory_order_relaxed);
     std::memcpy(out, raw, 32);
     if (crop_film()) out[7] |= 1u << 24 | (g_options.wide_10 ? 1u << 26 : 0u);   // kCropFilm, kCropTen
     if (g_detail.load(std::memory_order_relaxed)) out[7] |= 1u << 25;   // the detail look (blit.wgsl detail_look; tests: F7)
@@ -9475,9 +9548,9 @@ void encode_smaa(WGPUCommandEncoder enc) {
     wgpuComputePassEncoderRelease(pass);
 }
 
-WGPUBindGroup make_group(WGPUBuffer params, WGPUBuffer data) {
+WGPUBindGroup make_group(WGPUBuffer params, WGPUBuffer data, WGPUBuffer scratch = g_scratch) {
     WGPUBindGroupEntry e[9] = {};
-    WGPUBuffer buffers[9] = {g_vram, g_tables, params, data, g_clut, g_scratch, g_cache, g_decoded, data};
+    WGPUBuffer buffers[9] = {g_vram, g_tables, params, data, g_clut, scratch, g_cache, g_decoded, data};
     for (int i = 0; i < 9; ++i) {
         e[i] = WGPU_BIND_GROUP_ENTRY_INIT;
         e[i].binding = static_cast<std::uint32_t>(i);
@@ -9547,6 +9620,7 @@ bool film_showing() {
 constexpr std::uint32_t kCropFilm = 1u << 24;   // blit options: the 4:3 picture cut to 16:9 (the middle 21/26 of its lines, gs.cpp lowered); with kCropTen, 1u << 26, to 16:10 (35/39)
 bool crop_film() { return g_options.widescreen && !g_options.wide_bars && !g_options.stretch && (ps2::gs::wide_hud_on() ? g_last_src.flat : film_showing()); }   // (a room that is a painting too)
 float picture_aspect(float w, float h) {
+    if (g_shown_aspect != aspect::Mode::host) return aspect::ratio(g_shown_aspect);
     if (g_options.widescreen && g_options.wide_bars && !g_options.stretch && (film_showing() || ps2::gs::screen_2d() || g_last_src.flat)) return 4.0f / 3.0f;   // films; 2D-only screens (gs.cpp)
     if (g_options.stretch && w > 0.0f && h > 0.0f) return w / h;
     return !g_options.widescreen ? 4.0f / 3.0f : g_options.wide_10 ? 16.0f / 10.0f : 16.0f / 9.0f;
@@ -9562,7 +9636,9 @@ void film_ahead() {
 
 bool g_spatial_active = false;
 WGPUTextureView g_spatial_target = nullptr;
+#include "spatial_capture.inc"
 void reset_spatial() {
+    ink::reset();
     if (g_spatial_active) spatial::presenter.reset();
     g_spatial_active = false;
 }
@@ -9589,7 +9665,8 @@ void encode_present(WGPUCommandEncoder enc, WGPUTextureView view, const WGPUPass
     if (view != g_spatial_target)
         wgpuRenderPassEncoderSetViewport(rp, (w - vw) * 0.5f, (h - vh) * 0.5f, vw, vh, 0.0f, 1.0f);
     wgpuRenderPassEncoderSetPipeline(rp, pipeline ? pipeline : g_blit);
-    wgpuRenderPassEncoderSetBindGroup(rp, 0, g_blit_group, 0, nullptr);
+    const auto group = view == g_spatial_target && ink::showing ? ink::showing->blit : g_blit_group;
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, group, 0, nullptr);
     wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
     if (!pipeline && g_overlay.on && g_overlay.group && g_surface_width && g_surface_height) {
         // the panel's own rectangle, cut to the window (a window made smaller than the panel shows its top left part)
@@ -10142,6 +10219,7 @@ void submit(WGPUTextureView present_view = nullptr) {
     const bool ahead = async && post::ahead();   // (the hand-overs before this one may still wait: the same thread does them, in their order)
     if (!ahead) post::drain();  // the last hand-over is submitted (and its picture presented) before anything of this one reaches the queue
     finish_tiles(true);  // the helper's lists go into the arena before it is measured, copied or uploaded
+    ink::split();
     place_shapes();
     if (g_bench.capturing) bench_capture();
     if (g_profile_out && g_timestamps && frame_count() >= g_profile_from && frame_count() < g_profile_to) {
@@ -10151,6 +10229,7 @@ void submit(WGPUTextureView present_view = nullptr) {
         return;
     }
     ensure_capacity();
+    ink::bind();
     const bool card_work = g_live && hw::live_pending();
     if (card_work) hw::live_prepare();
     if (ps2::hitch::on()) {
@@ -10236,6 +10315,7 @@ void submit(WGPUTextureView present_view = nullptr) {
         ++command_index;
         ++g_dispatches[c.pipeline];
         if (skip & (1u << c.pipeline)) continue;
+        if (c.param == ink::auxiliary && !ink::capture) continue;
         const WGPUComputePipeline program = pipeline_of(c);
         if (c.pipeline != current || program != current_program) {
             wt::Scope s(wt::kSetPipeline);
@@ -10246,12 +10326,14 @@ void submit(WGPUTextureView present_view = nullptr) {
         const std::uint32_t offset = c.param * kParamStride;
         {
             wt::Scope s(wt::kSetGroup);
-            wgpuComputePassEncoderSetBindGroup(pass, 0, g_group, 1, &offset);
+            const auto group = c.param == ink::auxiliary ? ink::capture : g_group;
+            wgpuComputePassEncoderSetBindGroup(pass, 0, group, 1, &offset);
         }
         wt::Scope s(wt::kDispatch);
         wgpuComputePassEncoderDispatchWorkgroups(pass, c.x, c.y, 1);
     }
     if (card_work) pass = hw::live_encode(enc, ~0u, pass);
+    ink::encoded();
     if (pass) {
         wt::Scope s(wt::kEndPass);
         wgpuComputePassEncoderEnd(pass);
@@ -17554,11 +17636,13 @@ void state_copy_poll() {
 bool g_clock_loaded = false;   // a state was loaded since the last vblank (vblank_seen)
 void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, const std::vector<std::uint32_t> &clut) {
     wait_idle();
+    ink::reset();
     captures_clear();  // the pictures kept from before the state are not in its memory
     g_clock_loaded = true;
     mid::forget();
     // Even an equal-size load belongs to a different point in the game.
     // Never weave the last field from before a load into its first frame.
+    if (g_shown_aspect != aspect::Mode::host) g_film_until.store(0, std::memory_order_relaxed);
     g_have_previous = false;
     smaa::last_ran = false;
     ++g_picture_epoch;
@@ -18129,6 +18213,7 @@ void set_scale(std::uint32_t new_scale) {
     }
     // The glyph cache switches from 2x to 4x sheets across this boundary.
     // A partially uploaded 2x sheet must never be completed as a 4x sheet.
+    ink::reset();
     if ((new_scale >= 3) != (g_scale >= 3)) forget_letter_pictures();
 #endif
     if (new_scale < g_scale) mid::g_more_room = true;
@@ -18266,7 +18351,7 @@ std::uint64_t picture_work() {  // everything given to the chip that is not the 
     std::uint64_t total = g_commands.size();
     for (int k = 0; k < kPipelines; ++k)
         if (k != kDisplay) total += g_dispatches[k];
-    return total;
+    return total - ink::extra_rasters;
 }
 
 void picture_key(const DisplaySource &src, std::uint32_t (&key)[29]) {
@@ -18296,12 +18381,14 @@ std::optional<bool> try_spatial(const std::uint32_t words[16], bool redraw) {
             });
         });
     if (!g_spatial_target) return {};
+    ink::begin(words, redraw);
     // post::g_present_texture stays null, so submit cannot hand this view
     // to the surface-presenting worker. Queue completion covers all writes.
     submit(g_spatial_target);
+    ink::showing = nullptr;
     g_spatial_target = nullptr;
     return host.present(g_queue, [](bool shown) {
-        if (shown) g_surface_presents.fetch_add(1, std::memory_order_relaxed);
+        if (shown) count_present();
         else invalidate_picture();
     }, redraw);
 }
@@ -18316,6 +18403,18 @@ bool present(const DisplaySource &given) {
         std::fprintf(stderr, "[gpu] V-Sync %s: presenting with %s\n", g_vsync ? "on" : "off", present_mode_name(g_present_mode));
     }
     g_last_src = src;
+    auto shape = ps2::gs::frame_aspect(src.fbp >> 5);
+    if (shape != aspect::Mode::host && g_options.wide_bars &&
+        (src.flat || (!ps2::gs::wide_hud_on() && film_showing())))
+        shape = aspect::Mode::original;
+    if (shape != g_shown_aspect) {
+        // The GS image dimensions stay constant across a projection change.
+        // Force a new present and keep old fields and native glyphs out.
+        g_shown_aspect = shape;
+        g_have_previous = false;
+        smaa::last_ran = false;
+        ++g_picture_epoch;
+    }
     apply_pending_scale();
     chip_step(), solid_sent();
     static PresentLog log;
@@ -18674,7 +18773,7 @@ bool present_again(bool update_scale) {
     bool shown = true;
 #ifndef __EMSCRIPTEN__
     shown = wgpuSurfacePresent(g_surface) == WGPUStatus_Success;
-    if (shown) g_surface_presents.fetch_add(1, std::memory_order_relaxed);
+    if (shown) count_present();
     else invalidate_picture();
 #endif
     wgpuTextureViewRelease(target);

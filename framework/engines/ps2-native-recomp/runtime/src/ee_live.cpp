@@ -2052,7 +2052,10 @@ std::size_t scan_effects(const EffectVisitor &visit) {
         if (bytes.size() > kRamSize - pre::kBase) throw std::runtime_error("effect outside EE RAM");
         const auto end = pre::kBase + static_cast<std::uint32_t>(bytes.size());
         std::memcpy(g_ram + pre::kBase, bytes.data(), bytes.size());
-        for (const auto &[lo, hi] : code_stretches(pre::kBase, end)) {
+        for (const auto &[lo, last] : code_stretches(pre::kBase, end)) {
+            // A bare return at the end of a callback table's code needs
+            // its delay slot for the recompiler to accept the entry.
+            const auto hi = last + (effect_delay_slot(bytes, last - pre::kBase) ? 4u : 0u);
             const auto size = std::min(std::max(hi - lo, 0x400u), static_cast<std::uint32_t>(kRamSize - lo));
             recomp::LiveRequest r;
             r.base = r.text_begin = lo;

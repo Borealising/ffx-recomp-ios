@@ -13,6 +13,7 @@
 #include "iop/sio2.hpp"
 #include "iop/spu2.hpp"
 #include "ipu/ipu.hpp"
+#include "ps2/aspect.hpp"
 #include "ps2/crash.hpp"
 #include "ps2/disc.hpp"
 #include "ps2/ee_live.hpp"
@@ -545,27 +546,62 @@ struct WideRules {
     }
 };
 
-void write_host_flags() {
+void write_host_flags(bool restoring = false) {
     static const WideRules rules;
-    const bool wide = g_options.widescreen && !g_options.stretch;   // stretch: the console's own picture, stretched
-    const int shape = !wide ? 0 : g_options.wide_10 ? 2 : 1;
+    const bool paired = aspect::lens.matches(rules.cameras);
+    aspect::calibrated.store(paired, std::memory_order_relaxed);
+    aspect::latched = aspect::request.load(std::memory_order_relaxed);
+    bool livePair = false;
+    if (aspect::expanded(aspect::latched)) {
+        // Pair only recognized horizontal and vertical settings. A new
+        // edition or a scene with its own projection keeps its normal view.
+        bool known = paired;
+        if (paired) for (const auto &c : rules.cameras) {
+            const auto x = ld32(c.at);
+            if (x != c.is[0] && x != c.is[1] && x != c.is[2]) continue;
+            const auto y = ld32(c.at + 4);
+            livePair = true;
+            if (y != aspect::lens.vertical[0] && !aspect::lens.expandedPair(x, y)) known = false;
+        }
+        if (!known) aspect::latched = aspect::fitted(aspect::latched);
+    }
+    const auto camera = aspect::resolve(aspect::latched, g_options.widescreen && !g_options.stretch, g_options.wide_10);
+    const bool expanded = aspect::expanded(camera);
+    const bool wide = aspect::wideHUD(camera) || expanded;
+    const int shape = aspect::camera(camera);
+    const int hudShape = expanded ? 0 : shape;
     const bool painting = wide && std::any_of(rules.flat.begin(), rules.flat.end(), WideRules::read), page = wide && WideRules::read(rules.page), up = WideRules::read(rules.hud);
     int light = -1, band = 0;   // a room that is one picture, seen whole
     for (const WideRules::Word &w : rules.whole) if (wide && !page && WideRules::read(w)) light = w.light, band = w.band;
-    const int scene = painting ? 0 : shape;
+    const int scene = painting || (expanded && (page || light >= 0 || WideRules::read(rules.map))) ? 0 : shape;
+    aspect::expanding.store(expanded && scene && livePair, std::memory_order_relaxed);
     st16(kHostFlags, static_cast<std::uint32_t>(scene));
     // The switched instructions give the cameras their shape when a room starts, before it is known to be a painting; a state can be from another shape too
-    for (const WideRules::Camera &c : rules.cameras)
-        if (const std::uint32_t is = ld32(c.at), asks = c.is[scene]; is != asks && (is == c.is[0] || is == c.is[1] || is == c.is[2])) st32(c.at, asks);
+    for (const WideRules::Camera &c : rules.cameras) {
+        const auto x = ld32(c.at);
+        if (x != c.is[0] && x != c.is[1] && x != c.is[2]) continue;
+        if (paired) {
+            const auto y = ld32(c.at + 4), target = aspect::lens.vertical[expanded ? scene : 0];
+            if (y != aspect::lens.vertical[0] && !aspect::lens.expandedPair(x, y)) continue;
+            if (y != target) st32(c.at + 4, target);
+        }
+        if (x != c.is[scene]) st32(c.at, c.is[scene]);
+    }
     static bool behind = false;   // the room a menu was opened over is a painting
-    if (!page) behind = painting;
+    if (restoring || !page) behind = painting;
     static int map = 0;   // the room is a map, or was until a moment ago: its number changes when it is left, and its last picture fades for half a second more
-    map = WideRules::read(rules.map) ? 45 : std::max(0, map - 1);
+    map = WideRules::read(rules.map) ? 45 : restoring ? 0 : std::max(0, map - 1);
     gs::set_wide_scene(painting && !page, page, page && WideRules::read(rules.spread), painting || behind, light, wide && !page && map > 0, band);
     const bool sides = wide && up && !painting;   // the HUD of a battle
-    if (!rules.places.empty()) rules.put(sides ? shape : 0, up, page ? shape : 0);
-    st16(kHostFlags + 8u, sides ? static_cast<std::uint32_t>(shape) : 0u);
-    st16(kHostFlags + 10u, static_cast<std::uint32_t>(shape));   // the picture's shape, paintings too
+    if (!rules.places.empty()) rules.put(sides ? hudShape : 0, up, page ? hudShape : 0);
+    st16(kHostFlags + 8u, sides ? static_cast<std::uint32_t>(hudShape) : 0u);
+    st16(kHostFlags + 10u, static_cast<std::uint32_t>(hudShape));   // the picture's shape, paintings too
+#ifdef PS2_SEPARATE_MARKERS
+    // Only translations prepared by camera_toggles() read this field.
+    // Expanded scenes use original-width HUD coordinates, so their
+    // projected marks need no inverse widescreen correction.
+    if (!rules.cameras.empty()) st16(kHostFlags + 12u, expanded ? 0u : static_cast<std::uint32_t>(scene));
+#endif
     // flag 1, PS2_HOST_FLAG1=1: a game option switched in the translation (Final Fantasy X: Al Bhed subtitles translated, the launcher's
     // option; patches/widescreen.toggles)
     // flags 1..3 can be switched while the game runs (ps2::set_host_flag: the quick menu's Game options)
@@ -1743,7 +1779,12 @@ constexpr std::uint32_t kStateVersion = 11;
 // The serial of the disc a state was made with ("SCES-50490"), "" when it does not say. boot() leaves the boot program's name in the memory at
 // 0x800, and a state has the memory right after the processor: machine_state() writes the magic, the version, the tag "ee", g_cpu, g_ram.
 // A state is the whole machine, so the same game's disc in another language cannot go on with it: that one has another program and other files.
-constexpr std::size_t kStateArgs = sizeof kStateMagic + sizeof kStateVersion + 8 + sizeof(Cpu) + 0x800;
+constexpr std::size_t kStateRam = sizeof kStateMagic + sizeof kStateVersion + 8 + sizeof(Cpu);
+constexpr std::size_t kStateArgs = kStateRam + 0x800;
+void persist_camera(state::Writer &writer) {
+    if (aspect::calibrated.load(std::memory_order_relaxed) && writer.out.size() >= kStateRam + kRamSize)
+        aspect::lens.resetSavedHeight({writer.out.data() + kStateRam, kRamSize});
+}
 std::string serial_from_args(const char *args, std::size_t size) {
     std::uint32_t name = 0;  // argv[0]
     if (size > 8) std::memcpy(&name, args, sizeof name);
@@ -1850,6 +1891,10 @@ void machine_state(state::Stream &s) {
     vif::state(s);
     vu::state(s);
     ipu::state(s);
+    // A live host owns the camera selection. Reapply it to the restored
+    // RAM and publish the same scene to the GS before the first draw.
+    if (s.loading() && aspect::request.load(std::memory_order_relaxed) != aspect::Mode::host)
+        write_host_flags(true);
     gs::state(s);
     gif::state(s);
     iop::state(s);
@@ -1863,6 +1908,7 @@ bool save_state(const std::string &path) {
     try {
         state::Writer w;
         machine_state(w);
+        persist_camera(w);
         // temp file + rename: a crash, a kill or a full disk during the write keeps the state that was there before
         std::string why;
         if (!os::replace_file(path, w.out.data(), w.out.size(), &why)) throw std::runtime_error(why);

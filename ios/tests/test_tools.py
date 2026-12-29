@@ -37,6 +37,24 @@ class Profiles(unittest.TestCase):
                     for file in build.profile(Path(d), name):
                         self.assertTrue(file.is_file() and file.stat().st_size)
 
+    def test_battle_markers_use_the_hud_condition(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for name in (*build.EUROPE, build.INTERNATIONAL):
+                _, source, _ = build.profile(root, name)
+                original = source.read_text()
+                adjusted = build.camera_toggles(root, source).read_text()
+                self.assertEqual(original, adjusted.replace("0001000C", "00010000"))
+                self.assertEqual(source.read_text(), original)
+                changed = [line for line in adjusted.splitlines() if "0001000C" in line]
+                self.assertEqual(len(changed), 31)
+                self.assertEqual(sum(line.startswith("001B") for line in changed), 4)
+                self.assertEqual(sum(line.startswith("001D") for line in changed), 27)
+            broken = root / "changed-profile.txt"
+            broken.write_text(original.replace("00010000 ", "00010004 "))
+            with self.assertRaisesRegex(ValueError, "camera profile"):
+                build.camera_toggles(root, broken)
+
     def test_bundle_stability(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -123,7 +141,8 @@ class Update(unittest.TestCase):
                           FFX_DATA=self.work, FFX_LIBS=self.work / "ios-check", FFX_WGPU=self.work / "wgpu-ios")
         else:
             values.update(PS2_GENERATED=self.work / "generated", PS2_EFFECTS=self.work / "effects",
-                          PS2_WGPU_DIR=self.work / "wgpu-ios", PS2_AOT_ONLY="ON", CMAKE_BUILD_TYPE="Release")
+                          PS2_WGPU_DIR=self.work / "wgpu-ios", PS2_AOT_ONLY="ON",
+                          PS2_SEPARATE_MARKERS="ON", CMAKE_BUILD_TYPE="Release")
         values.update(overrides)
         (folder / "CMakeCache.txt").write_text("".join(f"{k}:STRING={v}\n" for k, v in values.items() if v is not None))
         return folder
@@ -167,6 +186,7 @@ class Update(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Regenerate"):
             build.check_device_cache(self.work, build.ENGINE, signing=True)
         for change in (dict(CMAKE_OSX_SYSROOT="iPhoneSimulator26.0.sdk"), dict(PS2_AOT_ONLY="OFF"),
+                       dict(PS2_SEPARATE_MARKERS="OFF"), dict(PS2_SEPARATE_MARKERS=None),
                        dict(CMAKE_OSX_ARCHITECTURES="x86_64"), dict(CMAKE_GENERATOR="Xcode"),
                        dict(PS2_RUNTIME_LIB="old.a"), dict(PS2_GENERATED=self.work / "other"),
                        dict(CMAKE_BUILD_TYPE="Debug"), dict(PS2_EFFECTS=None)):
@@ -175,6 +195,51 @@ class Update(unittest.TestCase):
                 build.check_device_cache(self.work, build.ENGINE, signing=True)
         self.device_cache(app=False, CMAKE_OSX_SYSROOT="/SDKs/iPhoneOS26.0.sdk")
         build.check_device_cache(self.work, build.ENGINE, signing=True)
+
+    def seed_translation(self):
+        for name in build.TRANSLATION_INPUTS:
+            (self.work / name).parent.mkdir(exist_ok=True)
+            (self.work / name).write_text("{}")
+        build.update(self.work / "translation.json", build.translation_stamp(self.work))
+
+    def test_translation_stamp_detects_changed_tables_and_interruption(self):
+        self.seed_translation()
+        build.check_translation(self.work)
+        with patch.object(build, "TRANSLATION_REVISION", 1), self.assertRaisesRegex(ValueError, "full build"):
+            build.check_translation(self.work)
+        for name in build.TRANSLATION_INPUTS:
+            (self.work / name).write_text("changed")
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "full build"):
+                build.check_translation(self.work)
+            (self.work / name).write_text("{}")
+        (self.work / "translation.json").unlink()
+        with self.assertRaisesRegex(ValueError, "full build"):
+            build.check_translation(self.work)
+
+    def test_wrong_image_keeps_cache_but_partial_translation_invalidates_it(self):
+        self.seed_translation()
+        image = self.work / "input.iso"
+        image.write_bytes(b"sample")
+        manifest = dict(serial=build.INTERNATIONAL, size=image.stat().st_size, sha256=build.sha256(image))
+        (self.work / "disc.json").write_text(json.dumps(manifest))
+        build.update(self.work / "translation.json", build.translation_stamp(self.work))
+
+        def extract(script, command, source, folder, name):
+            self.assertEqual(command, "extract")
+            Path(folder, name).write_text("BOOT2=cdrom0:/" + build.INTERNATIONAL)
+
+        with (patch.object(build, "python", side_effect=extract),
+              patch.object(build, "run", side_effect=RuntimeError("interrupted")),
+              patch.object(build, "profile", return_value=(None, None, None)), redirect_stdout(io.StringIO())):
+            image.write_bytes(b"different")
+            with self.assertRaisesRegex(ValueError, "different image"):
+                build.translate(self.work, image, 1)
+            build.check_translation(self.work)
+            image.write_bytes(b"sample")
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                build.translate(self.work, image, 1)
+            with self.assertRaisesRegex(ValueError, "full build"):
+                build.check_translation(self.work)
 
     def test_install_refreshes_native_archives_before_signing(self):
         project = self.device_cache() / "FFXRecomp.xcodeproj"
@@ -200,6 +265,9 @@ class Update(unittest.TestCase):
               patch.object(subprocess, "run", side_effect=AssertionError("unexpected subprocess")),
               redirect_stdout(io.StringIO())):
             with patch.object(sys, "argv", argv + ["--check"]):
+                with self.assertRaisesRegex(ValueError, "full build"):
+                    install.main()
+                self.seed_translation()
                 install.main()
             (libs / "CMakeCache.txt").unlink()
             with patch.object(sys, "argv", argv), self.assertRaisesRegex(ValueError, "Regenerate"):
@@ -256,15 +324,21 @@ class Update(unittest.TestCase):
                 build.main()
             invoke.assert_not_called()
             link.assert_not_called()
-            for name in ("generated/table.cpp", "generated/vu1_table.cpp", "effects/table.cpp"):
+            for name in build.TRANSLATION_INPUTS:
+                if name == "disc.json":
+                    continue
                 (work / name).parent.mkdir(exist_ok=True)
                 (work / name).touch()
+            with self.assertRaisesRegex(ValueError, "full build"):
+                build.main()
+            build.update(work / "translation.json", build.translation_stamp(work))
             for name in ("libps2game.a", "libps2effects.a", "libps2runtime.a"):
                 (work / "ios-check").mkdir(exist_ok=True)
                 (work / "ios-check" / name).touch()
             build.main()
             translate.assert_not_called()
             self.assertEqual(invoke.call_args_list[0].args[:5], ("cmake", "-S", build.ENGINE, "-B", work / "ios-check"))
+            self.assertIn("-DPS2_SEPARATE_MARKERS=ON", invoke.call_args_list[0].args)
             invoke.assert_called_with("cmake", "--build", work / "ios-check", "--target", "ffx_ios_libraries",
                                       "--parallel", 2)
             link.assert_called_once()

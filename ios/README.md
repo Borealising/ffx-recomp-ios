@@ -1,6 +1,6 @@
 # FFX Recomp on iPad
 
-**0.0.3** · [Community test guide](TESTING.md) · [0.1 roadmap](ROADMAP.md) · [License](../LICENSE)
+**0.0.4** · [Community test guide](TESTING.md) · [0.1 roadmap](ROADMAP.md) · [License](../LICENSE)
 
 This experimental iOS front end uses the upstream PS2 runtime and your own disc. It targets Apple silicon Macs for the build and arm64 iOS or iPadOS 17 and later for play. The main game, vector programs and disc effects are translated on the Mac before signing. The device runs that code without JIT permission. Metal still compiles graphics shaders.
 
@@ -28,7 +28,27 @@ Connect a hardware keyboard and open **Pause → Controls & Display → Keyboard
 
 ## Picture settings
 
-The Metal surface follows the current window’s pixel dimensions at the display’s native scale. The game keeps its original aspect ratio. In portrait or a narrow window, part of the screen remains black.
+The Metal surface follows the current window’s pixel dimensions at the display’s native scale. In Pause, **Scene** is the internal render size, **Image** is the fitted picture and **Display** is the whole drawable, including any black bars.
+
+### Camera view
+
+Choose a view on the start screen or in **Pause → Camera view**. Wider views show more scenery at the sides and make characters appear smaller. The setting stays on this device across quick loads and window changes.
+
+To fill the bars on a 4:3 iPad, select **16:10** or **16:9**, turn on **Expand vertically (Beta)** and resume. This keeps the wide horizontal view and draws more of the 3D world above and below it. The HUD uses its original 4:3 layout. Switch expansion off to return to the letterboxed wide view, or choose **4:3** for the original camera. Expansion starts off and remembers your preference for both wide views.
+
+| Camera view | What changes | Fitted image on a 2732 × 2048 display | Highest MetalFX scale for a 512 × 416 scene |
+| --- | --- | --- | --- |
+| 4:3 (default) | Original framing | 2730 × 2048 | 4× |
+| 16:10 | About 11% more horizontal coverage | 2732 × 1707 | 4× |
+| 16:9 | About 24% more horizontal coverage | 2732 × 1536 | 3× |
+| 16:10 with expansion | Same sides as 16:10, 20% more height | 2730 × 2048 | 4× |
+| 16:9 with expansion | Same sides as 16:9, 33% more height | 2730 × 2048 | 4× |
+
+These estimates come from the upstream [camera settings](../games/SCES-50490/patches/widescreen.toggles) for a scene at the same distance. Scripted cameras can differ. The same internal image holds a wider view, so the GPU still shades the same number of scene pixels. Additional visible objects can add work.
+
+Expansion needs a verified camera layout on the loaded disc. If the check fails the app keeps the standard wide view. Movies, painted backgrounds and menus keep their intended framing. Black bands drawn into a scene can remain. The expanded image always fits a 4:3 frame, so a differently shaped window can still have margins. Watch for objects popping in, missing scenery or misplaced markers at the new edges.
+
+### Resolution and upscaling
 
 **Auto** is the starting choice when higher resolutions are available. It starts at 3× on an iPad that can offer 5× and at 2× on other supported devices. It can lower detail during sustained slowdowns or heat. After a minute at normal speed and temperature it tries a higher setting again, at most once per level per session. Select a number to keep a fixed resolution. The app remembers the selection.
 
@@ -61,17 +81,21 @@ The Metal surface follows the current window’s pixel dimensions at the display
 
 Enable **Show performance** in **Controls & Display** to compare settings. The first line shows the current scale and scene size. The second shows game speed and Metal presentations per second. 100% is normal game speed. The renderer skips duplicate pictures, so 25 or 30 Hz can be normal even at 100%. The app redraws a paused picture when the window changes size or comes back to the foreground.
 
+**Native text (Beta)** appears when **MetalFX Spatial** and an HD text style are selected. Turn it on at 2× to 4× to draw supported letters directly into the final picture after scaling. It starts off and needs extra memory. The game still draws the scene at the selected internal resolution. The regular picture stays in use for unsupported lettering, overlapping cursors or fades, movies, and frames where MetalFX cannot enlarge the input. A count under Text style tells you how many frames have used native lettering this session.
+
+In **Pause → Controls & Display**, the performance panel freezes the last active sample, covering up to about ten seconds. Compare the same scene with one setting changed. Long frame gaps indicate uneven presentation even if game speed averages 100%. Audio gaps count missing samples at the app’s audio source. They cannot measure delay in headphones. **Review Test Details** lets you inspect the measurements before sharing them.
+
 ### Update a previous iPad build
 
-Back up **Saves** first. Use the same source folder, work directory, team and bundle identifier. After updating the source, run these commands from the repository root.
+Back up **Saves** first. Use the same source folder, work directory, team and bundle identifier. If upgrading from 0.0.3 or an early 0.0.4 preview, run one full build with the same ISO to regenerate the battle effects and camera rules. From the repository root, run
 
 ```sh
-python3 ios/build.py --app-only
+python3 ios/build.py "/path/to/your-own-disc.iso"
 python3 ios/install.py --check
 python3 ios/install.py
 ```
 
-The first command reuses the existing translation and rebuilds changed runtime and app sources. Use a full build if the translation tools or disc change. Keep the app installed throughout an update.
+For subsequent app-only updates, replace the first command with `python3 ios/build.py --app-only`. The build and install helpers check that the translation completed and that the tables still match. If either requests a full build, rerun the three commands above. Keep the app installed throughout an update. A different disc needs a separate work folder.
 
 ### Refresh a free Xcode install
 

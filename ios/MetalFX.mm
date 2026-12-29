@@ -6,7 +6,7 @@ namespace ffx::fx {
 bool available(id<MTLDevice>) { return false; }
 Metrics metrics() { return {}; }
 void setInactive(bool) {}
-void install(CAMetalLayer *) {}
+void install(CAMetalLayer *, bool) {}
 bool poll() { return false; }
 void shutdown() {}
 }
@@ -16,6 +16,7 @@ void shutdown() {}
 #include <os/proc.h>
 #endif
 #include "gs/gpu/spatial.hpp"
+#include "NativeText.hpp"
 #include <webgpu/wgpu.h>
 #include <atomic>
 #include <chrono>
@@ -27,6 +28,7 @@ namespace spatial = ps2::gs::gpu::spatial;
 using Clock = std::chrono::steady_clock;
 std::atomic<State> state{State::idle};
 std::atomic<uint64_t> frames{}, gpuUS{}, waitUS{}, failures{};
+std::atomic<uint64_t> textFrames{}, glyphs{}, textFallbacks{};
 std::atomic<bool> inactive{};
 std::atomic<unsigned> epoch{};
 
@@ -43,6 +45,8 @@ struct Slot {
     Signal ready;
     spatial::Completion complete{};
     unsigned epoch{};
+    NativeText text;
+    unsigned letters{};
 };
 constexpr unsigned count = 2;
 Slot slots[count];
@@ -53,6 +57,7 @@ WGPUTextureFormat format{};
 spatial::Size size{};
 id<MTLCommandQueue> queue;
 id<MTLRenderPipelineState> pipeline;
+id<MTLRenderPipelineState> textProgram;
 id<MTLFXSpatialScaler> scaler;
 id<MTLTexture> output;
 #ifdef FFX_SPATIAL_TEST
@@ -133,6 +138,8 @@ void encode(Slot &slot) {
     [render setFragmentTexture:output atIndex:0];
     [render setFragmentBytes:offset length:sizeof offset atIndex:0];
     [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    const unsigned letters = slot.letters;
+    if (letters) slot.text.draw(render);
     [render endEncoding];
     if (inactive || slot.epoch != epoch) {
         complete(false);
@@ -142,6 +149,10 @@ void encode(Slot &slot) {
     [cmd addCompletedHandler:^(id<MTLCommandBuffer> finished) {
         const bool shown = finished.status == MTLCommandBufferStatusCompleted;
         if (shown) {
+            if (letters) {
+                ++textFrames;
+                glyphs += letters;
+            }
             ++frames;
             if (finished.GPUEndTime > finished.GPUStartTime)
                 gpuUS += uint64_t((finished.GPUEndTime - finished.GPUStartTime) * 1e6);
@@ -278,7 +289,25 @@ WGPUTextureView begin(WGPUDevice dev, WGPUTextureFormat fmt, spatial::Size reque
         return nullptr;
     }
     slot.epoch = epoch;
+    slot.text.clear();
+    slot.letters = 0;
     return slot.view;
+}
+
+bool prepareText(const spatial::Text &text) {
+    Slot &slot = slots[(head + pending) % count];
+#if TARGET_OS_IOS
+    if (os_proc_available_memory() < (192u << 20)) {
+        ++textFallbacks;
+        return false;
+    }
+#endif
+    if (slot.epoch != epoch || !slot.text.prepare(queue.device, text, textProgram)) {
+        ++textFallbacks;
+        return false;
+    }
+    slot.letters = unsigned(text.glyphs.size());
+    return slot.letters > 0;
 }
 
 bool present(WGPUQueue producer, spatial::Completion complete, bool redraw) {
@@ -305,15 +334,16 @@ bool available(id<MTLDevice> metal) {
     return metal && [MTLFXSpatialScalerDescriptor supportsDevice:metal];
 }
 Metrics metrics() {
-    return {state, frames, gpuUS, waitUS, failures};
+    return {state, frames, gpuUS, waitUS, failures, textFrames, glyphs, textFallbacks};
 }
 void setInactive(bool value) {
     inactive = value;
     if (value) ++epoch;
 }
-void install(CAMetalLayer *layer) {
+void install(CAMetalLayer *layer, bool precompileText) {
     surface = layer;
-    spatial::presenter = {begin, present, reset};
+    textProgram = precompileText ? NativeText::precompile(layer.device) : nil;
+    spatial::presenter = {begin, present, reset, prepareText};
 }
 bool poll() {
     consume(false);
@@ -325,6 +355,7 @@ void shutdown() {
     device = nullptr;
     surface = nil;
     pipeline = nil;
+    textProgram = nil;
     queue = nil;
 #ifdef FFX_SPATIAL_TEST
     testScreen = nil;

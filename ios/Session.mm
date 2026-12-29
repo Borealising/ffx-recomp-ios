@@ -7,11 +7,16 @@
 #include <os/proc.h>
 
 #include "AudioPipe.hpp"
+#include "Camera.hpp"
 #include "MetalFX.hpp"
+#include "Performance.hpp"
 #include "Picture.hpp"
 #include "big_stack_thread.hpp"
 #include "gs/gpu/overlay.hpp"
+#include "gs/gpu/spatial.hpp"
+#include "ps2/aspect.hpp"
 #include "ps2/disc.hpp"
+#include "ps2/memory.hpp"
 #include "ps2/system.hpp"
 #include "ps2/video.hpp"
 
@@ -24,6 +29,7 @@
 namespace ps2::gs::gpu {
 void note_emulation_wait(double ms);
 void waits_ms(double (&out)[6]);
+std::uint64_t surface_presents();
 void set_letters(int pick);
 bool letters_loaded();
 }
@@ -31,6 +37,15 @@ bool letters_loaded();
 void register_generated_code();
 void register_generated_vu();
 void register_generated_effects();
+
+NSString *FFXAspectName(FFXAspect aspect) {
+    switch (aspect) {
+        case FFXAspectWide10: return @"16:10";
+        case FFXAspectWide9: return @"16:9";
+        case FFXAspectOriginal: return @"4:3";
+    }
+    return @"4:3";
+}
 
 using ffx::picture::Upscaler;
 static_assert(int(Upscaler::crisp) == FFXUpscalerCrisp && int(Upscaler::nearest) == FFXUpscalerNearest &&
@@ -63,15 +78,21 @@ std::atomic<uint64_t> presented{0};
 std::atomic<uint64_t> delivered{0};
 std::atomic<uint64_t> ticks{0}, consoleNanoseconds{0};
 std::atomic<uint64_t> requestedAudio{0};
+std::atomic<uint64_t> missingAudio{0};
+std::atomic<uint64_t> playSegment{0};
+ffx::performance::PresentTimes presentTimes;
 std::atomic<uint64_t> renderedSize{0};
 std::atomic<unsigned> actualScale{1}, requestedScale{0};
 std::atomic<int> cardResult{0};
 std::atomic<unsigned> saved{0}, loaded{0}, errors{0}, fallbacks{0}, scaleChanges{0};
 std::atomic<uint64_t> surfacePresents{0}, gpuMicroseconds{0};
 NSString *const scaleKey = @"InternalResolution";
+NSString *const aspectKey = @"CameraAspect";
+NSString *const expandKey = @"ExpandView";
 NSString *const sharpKey = @"SharpPicture";
 NSString *const upscalerKey = @"Upscaler";
 NSString *const textKey = @"TextStyle";
+NSString *const nativeTextKey = @"NativeText";
 NSString *const edgeKey = @"SmoothEdges";
 NSString *const statsKey = @"ShowStats";
 NSString *const preparingKey = @"StartingEnhancedPicture";
@@ -92,31 +113,43 @@ bool testing() {
     static const bool enabled = getenv("FFX_TEST") != nullptr;
     return enabled;
 }
+uint64_t footprint() {
+    task_vm_info_data_t vm = {};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    return task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm),
+                     &count) == KERN_SUCCESS ? vm.phys_footprint : 0;
+}
 void report(NSString *stage) {
     if (!testing()) return;
     static auto start = Clock::now();
     double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
     const uint64_t size = renderedSize.load();
     const uint64_t output = drawable.load();
-    task_vm_info_data_t vm = {};
-    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-    const bool measured = task_info(mach_task_self(), TASK_VM_INFO,
-        reinterpret_cast<task_info_t>(&vm), &count) == KERN_SUCCESS;
+    const uint64_t viewport = ps2::aspect::viewport.load();
+    const auto request = ps2::aspect::request.load();
+    const auto selected = ps2::aspect::fitted(request);
     double waits[6] = {};
     ps2::gs::gpu::waits_ms(waits);
     const auto fx = ffx::fx::metrics();
     NSDictionary *status = @{@"stage":stage, @"seconds":@(elapsed), @"ticks":@(ticks.load()),
         @"fxState":@(int(fx.state)), @"fxFrames":@(fx.frames), @"fxGPUUS":@(fx.gpuUS),
         @"hdTextLoaded":@(ps2::gs::gpu::letters_loaded()),
+        @"textFrames":@(fx.textFrames), @"glyphs":@(fx.glyphs), @"textFallbacks":@(fx.textFallbacks),
         @"fxWaitUS":@(fx.waitUS), @"fxFailures":@(fx.failures), @"consoleNS":@(consoleNanoseconds.load()),
         @"waitsMS":@[@(waits[0]),@(waits[1]),@(waits[2]),@(waits[3]),@(waits[4]),@(waits[5])],
         @"tempo":@(audio.tempo()), @"outputWidth":@(output >> 32), @"outputHeight":@(uint32_t(output)), @"gpuUS":@(gpuMicroseconds.load()),
-        @"presented":@(surfacePresents.load()), @"displayRequests":@(presented.load()),
+        @"presented":@(ps2::gs::gpu::surface_presents()), @"displayRequests":@(presented.load()),
         @"saves":@(saved.load()), @"loads":@(loaded.load()), @"errors":@(errors.load()),
         @"fallbacks":@(fallbacks.load()), @"switches":@(scaleChanges.load()), @"audio":@(delivered.load()), @"queued":@(audio.queued()),
-        @"audioRequested":@(requestedAudio.load()), @"scale":@(actualScale.load()),
+        @"audioRequested":@(requestedAudio.load()), @"audioMissing":@(missingAudio.load()),
+        @"segment":@(playSegment.load()), @"scale":@(actualScale.load()),
+        @"selectedAspect":@(selected == ps2::aspect::Mode::wide9 ? 2 : selected == ps2::aspect::Mode::wide10 ? 1 : 0),
+        @"expandedRequested":@(int(ps2::aspect::expanded(request))),
+        @"expandedActive":@(int(ps2::aspect::expanding.load())),
+        @"lensVerified":@(int(ps2::aspect::calibrated.load())),
+        @"viewWidth":@(viewport >> 32), @"viewHeight":@(uint32_t(viewport)),
         @"width":@(size >> 32), @"height":@(uint32_t(size)), @"options":@(ps2::video_options()),
-        @"thermal":@(NSProcessInfo.processInfo.thermalState), @"footprint":@(measured ? vm.phys_footprint : 0)};
+        @"thermal":@(NSProcessInfo.processInfo.thermalState), @"footprint":@(footprint())};
     NSURL *cache = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
     NSData *json = [NSJSONSerialization dataWithJSONObject:status options:NSJSONWritingSortedKeys error:nil];
     [json writeToURL:[cache URLByAppendingPathComponent:@"ffx-test.json"] atomically:YES];
@@ -165,6 +198,13 @@ void pace() {
 void rule(const char *key, NSString *name) {
     NSURL *url = [NSBundle.mainBundle URLForResource:name withExtension:@"txt"];
     if (url) setenv(key, url.fileSystemRepresentation, 1);
+}
+
+ps2::aspect::Mode cameraMode(FFXAspect choice, bool expand) {
+    using ps2::aspect::Mode;
+    if (choice == FFXAspectWide10) return expand ? Mode::expanded10 : Mode::wide10;
+    if (choice == FFXAspectWide9) return expand ? Mode::expanded9 : Mode::wide9;
+    return Mode::original;
 }
 
 bool configure(FFXDisc *disc, unsigned scale, unsigned filters, int textStyle) {
@@ -223,6 +263,13 @@ bool configure(FFXDisc *disc, unsigned scale, unsigned filters, int textStyle) {
     ps2::gs::gpu::set_letters(textStyle);
     rule("PS2_WIDE_RULES", @"rules");
     setenv("PS2_WIDE_HUD_TBP", "3200-3FFF", 1);
+    // Set the launch OSD once. Subsequent iOS changes travel through
+    // write_host_flags and the queued GS scene, never mutable host flags.
+    const auto camera = ps2::aspect::request.load();
+    opts.stretch = false;
+    opts.widescreen = ps2::aspect::wideHUD(camera);
+    opts.wide_10 = camera == ps2::aspect::Mode::wide10;
+    opts.wide_bars = true; // keep films, flat backgrounds and 2D screens intact
     setenv("PS2_FRAME_LATENCY", "2", 1);
     // Core Audio already regulates the console clock. A full refresh of
     // extra desktop buffering can hold the drawing thread off the next frame.
@@ -265,6 +312,25 @@ void updateAudio(AVAudioEngine *engine) {
 }
 }
 
+@implementation FFXPerformanceSample
+- (instancetype)initWithReading:(const ffx::performance::Sample &)reading {
+    if ((self = [super init])) {
+        _seconds = reading.seconds;
+        _speed = reading.speed;
+        _hz = reading.hz;
+        _pacingMS = reading.cadence.p95MS;
+        _metalFXMS = reading.metalFXMS;
+        _metalFXWaitMS = reading.waitMS;
+        _audioMS = reading.gapMS < 0 ? -1 : audio.queued() / 48.0;
+        _audioGapMS = reading.gapMS;
+        const auto bytes = footprint();
+        _memoryMiB = bytes ? double(bytes) / ffx::picture::MiB : -1;
+        _thermal = NSProcessInfo.processInfo.thermalState;
+    }
+    return self;
+}
+@end
+
 @interface FFXSave ()
 - (instancetype)initWithFile:(NSString *)file;
 - (void)requestLoad;
@@ -297,6 +363,7 @@ void updateAudio(AVAudioEngine *engine) {
     NSArray<NSNumber *> *_renderScales;
     NSInteger _renderScale, _textStyle;
     ffx::picture::Meter _meter;
+    ffx::performance::Window _window;
     ffx::picture::AdaptiveScale _adaptive;
     BOOL _scalePending;
     NSString *_performance;
@@ -305,6 +372,9 @@ void updateAudio(AVAudioEngine *engine) {
 @synthesize recovered = _recovered, renderScales = _renderScales;
 @synthesize smoothEdges = _smoothEdges, showStats = _showStats;
 @synthesize textStyle = _textStyle;
+@synthesize nativeText = _nativeText;
+@synthesize aspect = _aspect;
+@synthesize expandView = _expandView;
 
 - (instancetype)init {
     if ((self = [super init])) {
@@ -320,13 +390,23 @@ void updateAudio(AVAudioEngine *engine) {
         NSInteger savedScale = [defaults integerForKey:scaleKey];
         _renderScale = !_recovered && [_renderScales containsObject:@(savedScale)] ? savedScale : 1;
         _smoothEdges = [defaults boolForKey:edgeKey];
+        _wideAvailable = [NSBundle.mainBundle URLForResource:@"rules" withExtension:@"txt"] != nil;
+        const NSInteger camera = [defaults integerForKey:aspectKey];
+        _aspect = _wideAvailable && !_recovered && camera >= FFXAspectOriginal && camera <= FFXAspectWide9
+            ? FFXAspect(camera) : FFXAspectOriginal;
+        _expandView = _wideAvailable && !_recovered && [defaults boolForKey:expandKey];
         _showStats = [defaults boolForKey:statsKey];
         _metalFXAvailable = ffx::fx::available(device);
         const NSInteger saved = [defaults objectForKey:upscalerKey] ? [defaults integerForKey:upscalerKey] : -1;
         _upscaler = FFXUpscaler(ffx::picture::restore(saved, [defaults boolForKey:sharpKey], _metalFXAvailable));
         _textStyle = [defaults integerForKey:textKey];
+        _nativeText = [defaults boolForKey:nativeTextKey];
         if (_textStyle < 0 || _textStyle > 2) _textStyle = 0;
         if (_recovered) {
+            [defaults removeObjectForKey:aspectKey];
+            [defaults removeObjectForKey:expandKey];
+            _nativeText = NO;
+            [defaults removeObjectForKey:nativeTextKey];
             _textStyle = 0;
             [defaults setInteger:0 forKey:textKey];
             if (_upscaler == FFXUpscalerMetalFX) {
@@ -337,6 +417,11 @@ void updateAudio(AVAudioEngine *engine) {
             [defaults removeObjectForKey:preparingKey];
         }
         if (testing()) {
+            const char *ratio = getenv("FFX_TEST_ASPECT");
+            const int testAspect = ratio ? atoi(ratio) : 0;
+            _aspect = _wideAvailable && testAspect >= 0 && testAspect <= FFXAspectWide9
+                ? FFXAspect(testAspect) : FFXAspectOriginal;
+            _expandView = _wideAvailable && getenv("FFX_TEST_EXPAND") != nullptr;
             if (const char *value = getenv("FFX_TEST_SCALE")) {
                 int testScale = atoi(value);
                 _renderScale = [_renderScales containsObject:@(testScale)] ? testScale : 1;
@@ -346,6 +431,7 @@ void updateAudio(AVAudioEngine *engine) {
             const char *value = getenv("FFX_TEST_UPSCALER");
             const char *text = getenv("FFX_TEST_TEXT");
             _textStyle = text ? std::clamp(atoi(text), 0, 2) : 0;
+            _nativeText = getenv("FFX_TEST_NATIVE_TEXT") != nullptr;
             _upscaler = FFXUpscaler(ffx::picture::restore(value ? atoi(value) : -1,
                                                          getenv("FFX_TEST_SHARP") != nullptr, _metalFXAvailable));
         }
@@ -375,7 +461,37 @@ void updateAudio(AVAudioEngine *engine) {
     [self targetResolution:value ?: _automaticLimit];
 }
 
-- (unsigned)filters { return ffx::picture::filterMask(Upscaler(_upscaler), _smoothEdges); }
+- (void)setAspect:(FFXAspect)value {
+    if (value < FFXAspectOriginal || value > FFXAspectWide9 || _aspect == value) return;
+    if (!_wideAvailable && value != FFXAspectOriginal) return;
+    _aspect = value;
+    if (!testing()) [NSUserDefaults.standardUserDefaults setInteger:value forKey:aspectKey];
+    if (self.ready) ps2::aspect::request.store(cameraMode(value, _expandView));
+}
+
+- (BOOL)expansionAvailable {
+    return _wideAvailable && (!self.ready || ps2::aspect::calibrated.load());
+}
+- (BOOL)expanding { return self.ready && ps2::aspect::expanding.load(); }
+- (void)setExpandView:(BOOL)value {
+    if (value == _expandView || (value && (!self.expansionAvailable || _aspect == FFXAspectOriginal))) return;
+    _expandView = value;
+    if (!testing()) [NSUserDefaults.standardUserDefaults setBool:value forKey:expandKey];
+    if (self.ready) ps2::aspect::request.store(cameraMode(_aspect, value));
+}
+
+- (NSString *)viewportDescription {
+    const uint64_t size = ps2::aspect::viewport.load();
+    if (!size) return nil;
+    return [NSString stringWithFormat:@"%u × %u", unsigned(size >> 32), unsigned(size)];
+}
+
+- (unsigned)filters {
+    unsigned value = ffx::picture::filterMask(Upscaler(_upscaler), _smoothEdges);
+    if (_nativeText && _textStyle && _upscaler == FFXUpscalerMetalFX)
+        value |= ps2::gs::gpu::spatial::textOption;
+    return value;
+}
 - (BOOL)smoothEdges { return ffx::picture::smoothEdges(Upscaler(_upscaler), _smoothEdges); }
 - (void)setSmoothEdges:(BOOL)value {
     if (_upscaler == FFXUpscalerNearest || _upscaler == FFXUpscalerMetalFX) return;
@@ -394,7 +510,17 @@ void updateAudio(AVAudioEngine *engine) {
     if (self.ready && !self.hdTextLoaded) return;
     _textStyle = style;
     if (!testing()) [NSUserDefaults.standardUserDefaults setInteger:style forKey:textKey];
-    if (self.ready) ps2::gs::gpu::set_letters(int(style));
+    if (self.ready) {
+        ps2::gs::gpu::set_letters(int(style));
+        ps2::set_video_options(self.filters);
+    }
+}
+- (uint64_t)nativeTextFrames { return ffx::fx::metrics().textFrames; }
+- (void)setNativeText:(BOOL)value {
+    if (_nativeText == value) return;
+    _nativeText = value;
+    if (!testing()) [NSUserDefaults.standardUserDefaults setBool:value forKey:nativeTextKey];
+    if (self.ready) ps2::set_video_options(self.filters);
 }
 - (NSString *)upscalerStatus {
     if (_upscaler != FFXUpscalerMetalFX || !self.ready) return nil;
@@ -454,6 +580,9 @@ void updateAudio(AVAudioEngine *engine) {
 - (void)refresh {
     {
         std::lock_guard lock(gate);
+        // A short pause between two diagnostic samples must not be
+        // counted as time the game spent trying to draw the scene.
+        if (!paused && !inactive && (_paused || _interrupted || _inactive)) ++playSegment;
         paused = _paused || _interrupted;
         if (inactive && !_inactive) foregroundRefresh = true;
         inactive = _inactive;
@@ -463,6 +592,9 @@ void updateAudio(AVAudioEngine *engine) {
     if (!running) {
         [_engine pause];
         _meter = {};
+        // Keep the last immutable readout for the pause menu. The next
+        // measurement starts with a new baseline after the app resumes.
+        _window.reset();
         _adaptive.resetWindow();
     }
     if (self.inputChanged) self.inputChanged(running);
@@ -519,6 +651,7 @@ void updateAudio(AVAudioEngine *engine) {
             if (silent) *silent = NO;  // The last sample may still be fading out.
             delivered.fetch_add(count, std::memory_order_relaxed);
             requestedAudio.fetch_add(n, std::memory_order_relaxed);
+            if (count < n) missingAudio.fetch_add(n - count, std::memory_order_relaxed);
             return noErr;
         }];
     [_engine attachNode:source];
@@ -549,6 +682,7 @@ void updateAudio(AVAudioEngine *engine) {
 
 - (void)finish:(NSString *)reason {
     ffx::fx::shutdown();
+    ps2::gs::gpu::spatial::onPresent.store(nullptr);
     report(@"stopped");
     gameReady.store(false);
     audio.setMuted(true);
@@ -580,7 +714,8 @@ void updateAudio(AVAudioEngine *engine) {
     register_generated_vu();
     register_generated_effects();
     report(@"metal");
-    if (!testing()) [NSUserDefaults.standardUserDefaults setBool:(scale > 1 || (filters & 128u)) forKey:preparingKey];
+    if (!testing()) [NSUserDefaults.standardUserDefaults setBool:(scale > 1 || (filters & 128u) ||
+        ps2::aspect::expanded(ps2::aspect::request.load())) forKey:preparingKey];
     ps2::init_graphics();
     uint64_t size = dimensions.load();
     ps2::WindowTarget target;
@@ -592,7 +727,8 @@ void updateAudio(AVAudioEngine *engine) {
         [self finish:@"Metal could not start on this device. Check the device log for details."];
         return;
     }
-    ffx::fx::install(layer);
+    ffx::fx::install(layer, filters & ps2::gs::gpu::spatial::textOption);
+    ps2::gs::gpu::spatial::onPresent.store(+[] { presentTimes.mark(ffx::performance::now()); });
     report(@"boot");
     ps2::start_render_thread();
     ps2::start_vu_thread();
@@ -603,6 +739,9 @@ void updateAudio(AVAudioEngine *engine) {
         @autoreleasepool {
             uint32_t entry = 0;
             if (ps2::load_elf(elf, entry)) {
+                ps2::aspect::lens = ffx::camera::verify(disc.serial.UTF8String, [](uint32_t addr) {
+                    return ps2::ld32(addr);
+                });
                 std::vector<uint8_t>().swap(elf);
                 ps2::boot(entry, {program});
                 gameReady.store(true);
@@ -699,6 +838,7 @@ void updateAudio(AVAudioEngine *engine) {
 
 - (void)play:(FFXDisc *)disc layer:(CAMetalLayer *)layer {
     [self prepareSaves:disc];
+    ps2::aspect::request.store(cameraMode(_aspect, _expandView));
     _layer = layer;
     report(@"audio");
     if (!_renderScale && heatLevel() == ffx::picture::AdaptiveScale::Heat::critical) _targetScale = 1;
@@ -749,7 +889,23 @@ void updateAudio(AVAudioEngine *engine) {
 
 - (void)checkStatus {
     if (!self.ready) return;
-    if (_meter.sample(CACurrentMediaTime(), consoleNanoseconds.load(), surfacePresents.load())) {
+    const auto now = ffx::performance::now();
+    const auto elapsed = consoleNanoseconds.load(), frames = ps2::gs::gpu::surface_presents();
+    const bool baseline = !_meter.ready;
+    const bool updated = _meter.sample(now, elapsed, frames);
+    if (baseline || updated) {
+        const auto fx = ffx::fx::metrics();
+        const auto sample = _window.observe({now, elapsed, frames, requestedAudio.load(), missingAudio.load(),
+                                             fx.frames, fx.gpuUS, fx.waitUS}, presentTimes);
+        if (sample.seconds > 0) {
+            _performanceSample = [[FFXPerformanceSample alloc] initWithReading:sample];
+            if (testing()) std::fprintf(stderr,
+                "[ios-perf] %.2f s %.2f%% %.2f Hz gaps p95 %.2f max %.2f ms FX %.3f wait %.3f ms audio gaps %.2f ms\n",
+                sample.seconds, sample.speed, sample.hz, sample.cadence.p95MS, sample.cadence.maxMS,
+                sample.metalFXMS, sample.waitMS, sample.gapMS);
+        }
+    }
+    if (updated) {
         _performance = [NSString stringWithFormat:@"%.0f%%  ·  %.1f Hz", _meter.speed, _meter.hz];
         if (!_renderScale) {
             const auto heat = heatLevel();

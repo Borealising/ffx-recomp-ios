@@ -101,10 +101,11 @@ void checkSpatial(Metal &metal) {
     host.reset();
 
     unsigned submitted = 0;
-    auto frame = [&](u32 scale, bool redraw, bool stale = false) {
+    auto frame = [&](u32 scale, bool redraw, bool stale = false, const spatial::Text *text = nullptr) {
         auto input = begin(scale);
         if (!input || fx::metrics().state != fx::State::running) fail("MetalFX failed to begin");
         drawPattern(metal, input, panel(scale), ++submitted);
+        if (text && (!host.text || !host.text(*text))) fail("MetalFX rejected native text");
         if (stale) {
             fx::setInactive(true);
             fx::setInactive(false);
@@ -140,6 +141,29 @@ void checkSpatial(Metal &metal) {
                     double(after.gpuUS - before.gpuUS) / (1000 * batch), double(after.waitUS - before.waitUS) / (1000 * batch));
     }
 
+    // One physical pixel wide at every source scale. Sampling this stroke
+    // before the scaler would soften it or paint one of its neighbours.
+    auto sheet = std::make_shared<spatial::Atlas>();
+    sheet->width = sheet->height = 2;
+    sheet->pixels.assign(4, 0x80aa22de);
+    constexpr float unit = 512.f / 2730.f;
+    const spatial::Text text{512, 416, {{sheet, 128 * unit, 16, 129 * unit, 32, 0, 0, 2, 2, 0x80808080}}};
+    for (u32 scale : {2, 3, 4}) @autoreleasepool {
+        const auto before = fx::metrics();
+        for (int i = 0; i < 4; ++i) {
+            frame(scale, true, false, i < 2 ? &text : nullptr);
+            drained();
+            checkScreen(screen, submitted);
+            u32 line[3]{};
+            [screen getBytes:line bytesPerRow:sizeof line fromRegion:MTLRegionMake2D(128, 96, 3, 1) mipmapLevel:0];
+            if (line[0] != line[2] || (i < 2 ? line[1] != 0xffde22aa : line[1] != line[0]))
+                fail("Native text alignment or slot reuse");
+        }
+        const auto after = fx::metrics();
+        if (after.textFrames != before.textFrames + 2 || after.glyphs != before.glyphs + 2 ||
+            after.textFallbacks != before.textFallbacks) fail("Incorrect native text metrics");
+    }
+    std::printf("Native text retained a one-pixel stroke at 2x, 3x and 4x without leaking into reused slots.\n");
     // Reset and reconfiguration drain previously queued work. Backgrounding
     // between begin and present must reject the old frame on return.
     for (u32 scale : {2, 4, 2, 3, 2}) frame(scale, false);
@@ -147,14 +171,14 @@ void checkSpatial(Metal &metal) {
     drained();
     if (fx::metrics().state != fx::State::idle) fail("MetalFX reset did not clear state");
     checkScreen(screen, submitted);
-    frame(2, true, true);
+    frame(2, true, true, &text);
     drained(1);
     checkScreen(screen, submitted - 1);
     frame(2, false);
     fx::shutdown();
     drained(1);
     checkScreen(screen, submitted);
-    if (host.begin || host.present || host.reset) fail("MetalFX presenter still installed");
+    if (host.begin || host.present || host.reset || host.text) fail("MetalFX presenter still installed");
     device = nullptr;
     std::printf("MetalFX passed. %u displayed, %u stale frame rejected.\n", shown.load(), dropped.load());
 }

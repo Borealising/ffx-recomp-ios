@@ -908,6 +908,7 @@ void save(const std::string &stem) {
     case Serialized::done: break;
     }
     g_tries[0] = 0;
+    persist_camera(w);
     const std::string name = unique_name(dir, stem);
     std::vector<std::uint8_t> card;
     const bool copy_card = memory_card_image(card, true) || !g_options.memcard_path.empty();

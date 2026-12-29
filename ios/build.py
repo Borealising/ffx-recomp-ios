@@ -32,6 +32,10 @@ ARCHIVES = {
 }
 INTERNATIONAL = "SLPS_250.88"
 EUROPE = tuple(f"SCES_504.9{i}" for i in range(5))
+# Revision 2 preserved the final delay slot of short effect callbacks.
+# Revision 3 separates battle marker positions from the camera projection.
+TRANSLATION_REVISION = 3
+TRANSLATION_INPUTS = ("disc.json", "camera.toggles", "generated/table.cpp", "generated/vu1_table.cpp", "effects/table.cpp")
 
 
 def run(*args, **kwargs):
@@ -55,6 +59,19 @@ def update(path, value):
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_bytes(value)
         tmp.replace(path)
+
+
+def translation_stamp(work):
+    tables = {name: sha256(work / name) for name in TRANSLATION_INPUTS}
+    return json.dumps(dict(revision=TRANSLATION_REVISION, tables=tables), sort_keys=True).encode()
+
+
+def check_translation(work):
+    stamp = work / "translation.json"
+    if (not stamp.is_file() or not all((work / name).is_file() for name in TRANSLATION_INPUTS)
+            or stamp.read_bytes() != translation_stamp(work)):
+        raise ValueError("Run a full build once with your original ISO in the same work folder "
+                         "to refresh battle effects and camera settings before using --app-only or install.py.")
 
 
 def wgpu(work, target):
@@ -106,6 +123,35 @@ def profile(work, serial):
     return entries, toggles, base / "vu1.txt"
 
 
+def camera_toggles(work, source):
+    """Give projected battle markers their own host condition in private builds.
+
+    Both edition profiles use the first flag for the lens, clip planes and
+    marker positioning. The expanded 4:3 view needs the first two, while
+    marker positions are already correct for its original-width HUD. Keep
+    the upstream files, instruction words and regional relocations intact.
+    """
+    out = []
+    markers, lens = [], []
+    for line in source.read_text().splitlines(keepends=True):
+        fields = line.partition("#")[0].split()
+        if len(fields) == 4 and fields[2] == "00010000":
+            pc = int(fields[0], 16)
+            # The HP-bar bounds (1B) and actor marks (1D) are the same
+            # groups after the regional shifts. All are in these two banks.
+            if pc >> 16 in (0x1B, 0x1D):
+                markers.append((pc, fields[3]))
+                line = re.sub(r"^(\s*\S+\s+\S+\s+)00010000(?=\s)", r"\g<1>0001000C", line)
+            else:
+                lens.append((pc, fields[3]))
+        out.append(line)
+    if len(set(markers)) != 31 or len(markers) != 31 or len(lens) != 11:
+        raise ValueError("The upstream camera profile changed. Check the battle marker groups before translating.")
+    path = work / "camera.toggles"
+    update(path, "".join(out).encode())
+    return path
+
+
 def build(folder, jobs, *targets):
     run("cmake", "--build", folder, "--target", *targets, "--parallel", jobs)
 
@@ -146,7 +192,7 @@ def check_device_cache(work, source, *, signing=False):
         expected = dict(FFX_DATA=work, FFX_LIBS=work / "ios-check", FFX_WGPU=gpu, CMAKE_GENERATOR="Xcode")
     else:
         expected = dict(PS2_GENERATED=work / "generated", PS2_EFFECTS=work / "effects",
-                        PS2_WGPU_DIR=gpu, PS2_AOT_ONLY="ON", CMAKE_BUILD_TYPE="Release",
+                        PS2_WGPU_DIR=gpu, PS2_AOT_ONLY="ON", PS2_SEPARATE_MARKERS="ON", CMAKE_BUILD_TYPE="Release",
                         CMAKE_GENERATOR="Unix Makefiles")
     sdk = Path(values.get("CMAKE_OSX_SYSROOT", "")).name
     if (not re.fullmatch(r"iphoneos(?:(?:\d+(?:\.\d+)*)?\.sdk)?", sdk, re.I)
@@ -180,6 +226,8 @@ def translate(work, image, jobs):
         metadata = work / "disc.json"
         if metadata.exists() and json.loads(metadata.read_bytes()) != manifest:
             raise ValueError("This work folder belongs to a different image. Use --work with a new directory.")
+        # An interrupted translation must never look complete to an incremental build.
+        (work / "translation.json").unlink(missing_ok=True)
         update(disc / serial, Path(tmp, serial).read_bytes())
         update(disc / "SYSTEM.CNF", cnf.read_bytes())
         update(metadata, json.dumps(manifest).encode())
@@ -194,12 +242,13 @@ def translate(work, image, jobs):
     run(tools / "ffx_effects", image, work / "effects", work / "extra.txt")
     update(work / "entries.txt", entries.read_bytes() + b"\n" + (work / "extra.txt").read_bytes())
     run(tools / "eerecomp", disc / serial, "--entries", work / "entries.txt",
-        "--toggles", toggles, "--out", generated)
+        "--toggles", camera_toggles(work, toggles), "--out", generated)
     with tempfile.TemporaryDirectory(dir=work) as tmp:
         vu0, vu1 = Path(tmp, "vu0"), Path(tmp, "vu1")
         vu0.mkdir()
         python(GAME / "scripts/vu_from_recipe.py", disc / serial, recipe, vu1)
         run(tools / "vurecomp", vu1, generated, "--vu0-dir", vu0)
+    update(work / "translation.json", translation_stamp(work))
     return manifest
 
 
@@ -346,9 +395,7 @@ def main():
     libs = work / {"ios": "ios-check", "sim": "sim-engine", "mac": "mac-static"}[target]
     check_cache(libs, ENGINE)
     if args.app_only:
-        tables = ("disc.json", "generated/table.cpp", "generated/vu1_table.cpp", "effects/table.cpp")
-        if not all((work / path).is_file() for path in tables):
-            raise ValueError("Run a full build with the original ISO before using --app-only.")
+        check_translation(work)
     else:
         check_cache(work / "tools", ENGINE)
     os.umask(0o077)
@@ -360,7 +407,7 @@ def main():
     manifest = json.loads((work / "disc.json").read_bytes()) if args.app_only else translate(work, args.iso, args.jobs)
     # --app-only skips translation. Changes to the runtime and its headers must
     # still reach the linked app. CMake reuses unchanged native object files.
-    opts = ["-DCMAKE_BUILD_TYPE=Release", "-DPS2_AOT_ONLY=ON", f"-DPS2_WGPU_DIR={gpu}",
+    opts = ["-DCMAKE_BUILD_TYPE=Release", "-DPS2_AOT_ONLY=ON", "-DPS2_SEPARATE_MARKERS=ON", f"-DPS2_WGPU_DIR={gpu}",
             f"-DPS2_GENERATED={work / 'generated'}", f"-DPS2_EFFECTS={work / 'effects'}"]
     if target == "mac":
         opts += ["-DCMAKE_DISABLE_FIND_PACKAGE_SDL2=TRUE", "-DCMAKE_CXX_FLAGS_RELEASE=-O2 -DNDEBUG"]
