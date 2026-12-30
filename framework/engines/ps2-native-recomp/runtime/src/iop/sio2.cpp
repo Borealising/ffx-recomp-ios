@@ -20,6 +20,7 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -75,17 +76,18 @@ struct CardRevision {
     dev_t device{};
     ino_t inode{};
     off_t size{};
-    timespec written{};
+    timespec written{}, changed{};
     bool valid = false;
     static CardRevision read(const std::string &file) {
         struct stat entry{};
-        if (::lstat(file.c_str(), &entry) != 0) return {0, 0, 0, {}, errno == ENOENT};
-        return {entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtimespec, S_ISREG(entry.st_mode)};
+        if (::lstat(file.c_str(), &entry) != 0) return {0, 0, 0, {}, {}, errno == ENOENT};
+        return {entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtimespec, entry.st_ctimespec, S_ISREG(entry.st_mode)};
     }
     bool matches(const std::string &file) const {
         const CardRevision now = read(file);
         return valid && now.valid && device == now.device && inode == now.inode && size == now.size &&
-               written.tv_sec == now.written.tv_sec && written.tv_nsec == now.written.tv_nsec;
+               written.tv_sec == now.written.tv_sec && written.tv_nsec == now.written.tv_nsec &&
+               changed.tv_sec == now.changed.tv_sec && changed.tv_nsec == now.changed.tv_nsec;
     }
 };
 #endif
@@ -398,7 +400,11 @@ CardFile read_card_file(const std::string &file, std::vector<std::uint8_t> &data
     namespace fs = std::filesystem;
     const fs::path p = os::path(file);
     std::error_code error;
+#ifdef __APPLE__
+    const fs::file_status status = fs::symlink_status(p, error);
+#else
     const fs::file_status status = fs::status(p, error);
+#endif
     if (status.type() == fs::file_type::not_found) return CardFile::missing;
     if (error) {
         why = "it cannot be looked at (" + error.message() + ")";
@@ -462,22 +468,62 @@ std::string now_text() {
     return text;
 }
 
+// The backup folder can also contain a player's own copies. Only our
+// timestamped names, including a same-second suffix, belong to rotation.
+bool backup_name(std::string_view name, std::string_view prefix) {
+    constexpr std::string_view pattern = "####-##-##_##-##-##";
+    if (!name.starts_with(prefix) || !name.ends_with(".ps2") || name.size() < prefix.size() + pattern.size() + 4) return false;
+    name.remove_prefix(prefix.size());
+    name.remove_suffix(4);
+    for (std::size_t i = 0; i < pattern.size(); ++i)
+        if (pattern[i] == '#' ? name[i] < '0' || name[i] > '9' : name[i] != pattern[i]) return false;
+    name.remove_prefix(pattern.size());
+    return name.empty() || (name.size() > 1 && name.front() == '_' && name.find_first_not_of("0123456789", 1) == name.npos);
+}
+
 // the backups of a card, newest first (by the time the file was written, as quick saves: the clock goes back an hour once a year)
-std::vector<std::filesystem::path> list_backups(const std::string &card) {
+std::vector<std::filesystem::path> list_backups(const std::string &card, bool *complete = nullptr) {
     namespace fs = std::filesystem;
     const std::string prefix = os::utf8(os::path(card).stem()) + "_";
     std::vector<std::pair<fs::file_time_type, fs::path>> found;
     std::error_code error;
-    for (fs::directory_iterator it(backups_dir(card), error), end; !error && it != end; it.increment(error)) {
+    const auto dir = backups_dir(card);
+    const auto status = fs::symlink_status(dir, error);
+    if (complete) *complete = status.type() == fs::file_type::not_found;
+    if (!fs::is_directory(status)) return {};
+    bool readable = true;
+    for (fs::directory_iterator it(dir, error), end; !error && it != end; it.increment(error)) {
         const std::string name = os::utf8(it->path().filename());
-        if (name.size() <= prefix.size() + 4 || name.compare(0, prefix.size(), prefix) != 0 || name.compare(name.size() - 4, 4, ".ps2") != 0) continue;
         std::error_code time_error;
-        found.emplace_back(fs::last_write_time(it->path(), time_error), it->path());
+        if (!backup_name(name, prefix)) continue;
+        const auto entry = it->symlink_status(time_error);
+        if (time_error || !fs::is_regular_file(entry)) {
+            readable = false;
+            continue;
+        }
+        const auto written = fs::last_write_time(it->path(), time_error);
+        if (!time_error) found.emplace_back(written, it->path());
+        else readable = false;
     }
+    if (complete) *complete = readable && !error;
     std::sort(found.begin(), found.end(), [](const auto &a, const auto &b) { return a.first != b.first ? a.first > b.first : a.second > b.second; });
     std::vector<fs::path> paths;
     for (auto &entry : found) paths.push_back(std::move(entry.second));
     return paths;
+}
+
+// A clock change, a copied backup or a second recovery can reuse a timestamp.
+// Fail closed if we cannot find an unused name, including dangling links.
+std::filesystem::path unused_copy(const std::filesystem::path &first) {
+    namespace fs = std::filesystem;
+    for (unsigned n = 1; n <= 100; ++n) {
+        auto file = first;
+        if (n > 1) file = first.parent_path() / os::path(os::utf8(first.stem()) + "_" + std::to_string(n) + os::utf8(first.extension()));
+        std::error_code error;
+        if (fs::symlink_status(file, error).type() == fs::file_type::not_found) return file;
+        if (error) break;
+    }
+    return {};
 }
 
 // Copies the card file as it is now into its backups folder (see above). `must`: whatever the time since the last copy (the card
@@ -509,25 +555,53 @@ bool back_up(Card &c, bool must) {
     const fs::path dir = backups_dir(c.file);
     std::error_code error;
     fs::create_directories(dir, error);
+    if (error || !fs::is_directory(fs::symlink_status(dir, error))) return false;
     const std::string base = os::utf8(os::path(c.file).stem()) + "_" + now_text();
-    fs::path target = dir / os::path(base + ".ps2");
-    for (int n = 2; fs::exists(target, error) && n < 100; ++n) target = dir / os::path(base + "_" + std::to_string(n) + ".ps2");
-    if (!os::replace_file(os::utf8(target), current.data(), current.size(), &why)) {
+    const fs::path target = unused_copy(dir / os::path(base + ".ps2"));
+    if (target.empty()) return false;
+    if (!os::replace_file(os::utf8(target), current.data(), current.size(), &why, true)) {
         static bool complained = false;
         if (!complained) std::fprintf(stderr, "[mc] warning: no backup of the card was made: %s\n", why.c_str());
         complained = true;
         return false;
     }
     std::fprintf(stderr, "[mc] backup of the card file before it is replaced: %s\n", os::utf8(target).c_str());
-    const std::vector<fs::path> all = list_backups(c.file);
-    for (std::size_t i = kKeepBackups; i < all.size(); ++i) fs::remove(all[i], error);
+    // Keep the new copy even if the clock moved backwards. A broken
+    // backup does not count toward the ten recoverable cards.
+    if (earlier.size() >= kKeepBackups) {
+        std::size_t kept = 1;
+        for (const auto &path : earlier) {
+            std::vector<std::uint8_t> image;
+            if (read_card_file(os::utf8(path), image, why) != CardFile::good) continue;
+            if (++kept > kKeepBackups) fs::remove(path, error);
+        }
+    }
     return copied();
 #endif
 }
 
-// The card file `named` is damaged (or empty) and must not be used: the newest backup that passes the check takes its place. A
-// damaged file is first moved aside to "<name>.damaged-<date>_<time>.ps2", never deleted (its newest saves may still be worth
-// something to a tool such as mymc). Returns false, with nothing changed, when there is no good backup or the file cannot be moved.
+// Keep the original name occupied until the replacement is completely
+// written. A kill after a move but before the rename used to leave an
+// apparently new installation with no primary card.
+bool preserve_damage(const std::string &named) {
+    namespace fs = std::filesystem;
+    const auto aside = unused_copy(os::path(beside(named, ("damaged-" + now_text()).c_str())));
+    std::error_code error;
+    if (aside.empty() || !fs::copy_file(os::path(named), aside, fs::copy_options::none, error)) return false;
+    std::fprintf(stderr, "[mc] The damaged file is kept as %s.\n", os::utf8(aside).c_str());
+    return true;
+}
+
+bool newest_backup(const std::vector<std::filesystem::path> &backups, std::vector<std::uint8_t> &data) {
+    std::string why;
+    for (const auto &path : backups) {
+        if (read_card_file(os::utf8(path), data, why) == CardFile::good) return true;
+        std::fprintf(stderr, "[mc] the backup %s cannot be used (%s); trying an older one\n", os::utf8(path).c_str(), why.c_str());
+    }
+    return false;
+}
+
+// The newest whole backup takes the place of a damaged or empty card.
 bool restore_backup(const std::string &named, bool empty, std::vector<std::uint8_t> &data) {
 #ifdef __EMSCRIPTEN__
     (void)named;
@@ -536,28 +610,13 @@ bool restore_backup(const std::string &named, bool empty, std::vector<std::uint8
     return false;
 #else
     std::string why;
-    for (const std::filesystem::path &backup : list_backups(named)) {
-        std::vector<std::uint8_t> got;
-        if (read_card_file(os::utf8(backup), got, why) != CardFile::good) {
-            std::fprintf(stderr, "[mc] the backup %s is damaged too (%s); trying an older one\n", os::utf8(backup).c_str(), why.c_str());
-            continue;
-        }
-        if (!empty) {
-            const std::string aside = beside(named, ("damaged-" + now_text()).c_str());
-            if (!os::move_replacing(named, aside, &why)) {
-                std::fprintf(stderr, "[mc]          It cannot be moved aside (%s), so it is not replaced by a backup.\n", why.c_str());
-                return false;
-            }
-            std::fprintf(stderr, "[mc]          The damaged file is kept as %s.\n", aside.c_str());
-        }
-        if (!os::replace_file(named, got.data(), got.size(), &why))
-            std::fprintf(stderr, "[mc] warning: the backup cannot be copied to %s (%s); it is used from memory and written there on the next save\n",
-                         named.c_str(), why.c_str());
-        std::fprintf(stderr, "[mc]          The card was restored from the backup %s.\n", os::utf8(backup).c_str());
-        data.swap(got);
-        return true;
-    }
-    return false;
+    if (!newest_backup(list_backups(named), data) || (!empty && !preserve_damage(named))) return false;
+    if (!os::replace_file(named, data.data(), data.size(), &why))
+        std::fprintf(stderr, "[mc] warning: the backup cannot be copied to %s (%s); it is used from memory and written there on the next save\n",
+                     named.c_str(), why.c_str());
+    else
+        std::fprintf(stderr, "[mc] The card was restored from a backup.\n");
+    return true;
 #endif
 }
 
@@ -603,6 +662,9 @@ void load_card() {
     }
     std::vector<std::uint8_t> data;
     c.file = named;
+#ifdef __APPLE__
+    c.revision = CardRevision::read(named);
+#endif
     CardFile got = read_card_file(named, data, why);
     const bool has_backups = !list_backups(named).empty();
     if ((got == CardFile::damaged && (has_backups || data.size() == kCardBytes)) || (got == CardFile::empty && has_backups)) {
@@ -611,13 +673,13 @@ void load_card() {
         if (restore_backup(named, got == CardFile::empty, restored)) {
             data.swap(restored);
             got = CardFile::good;
+#ifdef __APPLE__
+            c.revision = CardRevision::read(named);
+#endif
         } else if (got == CardFile::damaged && data.size() == kCardBytes) {
-            const std::string aside = beside(named, ("damaged-" + now_text()).c_str());
-            if (os::replace_file(aside, data.data(), data.size(), &why))
-                std::fprintf(stderr, "[mc]          There is no good backup, so it is used as it is; a copy of it is kept as %s.\n", aside.c_str());
-            else
-                std::fprintf(stderr, "[mc]          There is no good backup, so it is used as it is (no copy of it could be made: %s).\n", why.c_str());
-            got = CardFile::good;
+            // An unreadable page can still leave other slots intact. Do
+            // not overwrite the only copy if preserving it failed.
+            got = preserve_damage(named) ? CardFile::good : CardFile::unusable;
         } else if (got == CardFile::empty) {
             got = CardFile::missing;
         }
@@ -627,6 +689,9 @@ void load_card() {
         std::fprintf(stderr, "[mc] warning: %s cannot be used as a memory card: %s.\n", named.c_str(), why.c_str());
         std::fprintf(stderr, "[mc]          It is left exactly as it is. This run uses the card %s instead, so saves go there.\n", fresh.c_str());
         c.file = fresh;
+#ifdef __APPLE__
+        c.revision = CardRevision::read(fresh);
+#endif
         got = read_card_file(fresh, data, why);
         if (got == CardFile::unusable || got == CardFile::damaged) {
             std::fprintf(stderr, "[mc] warning: %s cannot be used either: %s. No card is in slot 1; nothing is written.\n", fresh.c_str(), why.c_str());
@@ -642,9 +707,6 @@ void load_card() {
                      c.crash_file.c_str(), c.file.c_str());
     if (got == CardFile::good) c.data.swap(data);
     else c.data.assign(kCardBytes, 0xFF);
-#ifdef __APPLE__
-    c.revision = CardRevision::read(c.file);
-#endif
     other_discs_saves(c);
     c.present = true;
     std::fprintf(stderr, "[mc] card in slot 1: %s%s\n", c.file.c_str(), got == CardFile::good ? "" : " (new, unformatted)");
@@ -790,6 +852,28 @@ void run_transfer() {
 
 }
 
+// An older installation interrupted during recovery may have copies but
+// no primary file. Only use the app's formatted template on a new install.
+bool prepare_card(const std::string &file, const std::string &blank) {
+    namespace fs = std::filesystem;
+    std::error_code error;
+    const auto path = os::path(file);
+    if (!path.parent_path().empty() && !fs::is_directory(fs::symlink_status(path.parent_path(), error))) return false;
+    const auto status = fs::symlink_status(path, error);
+    if (status.type() != fs::file_type::not_found) return fs::is_regular_file(status);
+
+    bool complete = false;
+    const auto backups = list_backups(file, &complete);
+    std::vector<std::uint8_t> data;
+    std::string why;
+    if (backups.empty()) {
+        if (!complete || read_card_file(blank, data, why) != CardFile::good) return false;
+    } else if (!newest_backup(backups, data)) return false;
+    // An import through Files can finish after the initial absence check.
+    return os::replace_file(file, data.data(), data.size(), &why, true) ||
+           fs::is_regular_file(fs::symlink_status(path, error));
+}
+
 void reset() {
     std::memset(g_send3, 0, sizeof g_send3);
     std::memset(g_ctrl1, 0, sizeof g_ctrl1);
@@ -825,6 +909,10 @@ bool write_card_file(Card &c, bool hurry) {
     if (!problem.empty() && !said) std::fprintf(stderr, "[mc] warning: the card the game has now fails the check (%s); the card file is copied before it is replaced\n", problem.c_str());
     said = said || !problem.empty();
     if ((!hurry || !problem.empty()) && !back_up(c, !problem.empty()) && !problem.empty()) return false;
+#ifdef __APPLE__
+    // A backup may have taken time. Check again before publishing our save.
+    if (!c.revision.matches(c.file)) return false;
+#endif
     saves::to_file(c.data.data(), c.data.size());
     const bool done = os::replace_file(c.file, c.data.data(), c.data.size());
     saves::back_to_game(c.data.data(), c.data.size());
@@ -890,7 +978,11 @@ void write_card(bool hurry) {
         if (!complained) std::fprintf(stderr, "[mc] cannot write %s (the card stays in memory and is tried again)\n", c.file.c_str());
         complained = true;
         c.dirty = true;
-        if (g_options.on_memcard_write_failed) g_options.on_memcard_write_failed(false);
+        bool conflict = false;
+#ifdef __APPLE__
+        conflict = !c.revision.matches(c.file);
+#endif
+        if (g_options.on_memcard_write_failed) g_options.on_memcard_write_failed(conflict);
         return;
     }
 #ifdef __APPLE__

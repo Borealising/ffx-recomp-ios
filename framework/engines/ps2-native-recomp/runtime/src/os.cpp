@@ -33,15 +33,36 @@ std::string system_message(DWORD code) {
 
 }
 
-bool move_replacing(const std::string &from, const std::string &to, std::string *why) {
+static bool publish(const std::string &from, const std::string &to, std::string *why, bool create_only) {
 #ifdef _WIN32
     // MOVEFILE_WRITE_THROUGH: the call returns once the move is on the disk, not just in the system's cache
-    if (MoveFileExW(path(from).c_str(), path(to).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+    if (MoveFileExW(path(from).c_str(), path(to).c_str(), (create_only ? 0 : MOVEFILE_REPLACE_EXISTING) | MOVEFILE_WRITE_THROUGH)) return true;
     if (why) *why = system_message(GetLastError());
     return false;
 #else
     std::error_code error;
-    std::filesystem::rename(path(from), path(to), error);
+    if (!create_only) {
+        std::filesystem::rename(path(from), path(to), error);
+    } else {
+#ifdef __APPLE__
+        if (::renamex_np(from.c_str(), to.c_str(), RENAME_EXCL) != 0)
+            error = std::error_code(errno, std::generic_category());
+#elif defined(__EMSCRIPTEN__)
+        // The browser has a private filesystem for a single run and no hard links.
+        if (std::filesystem::symlink_status(path(to), error).type() == std::filesystem::file_type::not_found)
+            std::filesystem::rename(path(from), path(to), error);
+        else if (!error) error = std::make_error_code(std::errc::file_exists);
+#elif defined(__linux__) && defined(RENAME_NOREPLACE)
+        if (::renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) != 0)
+            error = std::error_code(errno, std::generic_category());
+#else
+        std::filesystem::create_hard_link(path(from), path(to), error);
+        if (!error) {
+            std::error_code ignored;
+            std::filesystem::remove(path(from), ignored);
+        }
+#endif
+    }
     if (error) {
         if (why) *why = error.message();
         return false;
@@ -58,6 +79,14 @@ bool move_replacing(const std::string &from, const std::string &to, std::string 
 #endif
     return true;
 #endif
+}
+
+bool move_replacing(const std::string &from, const std::string &to, std::string *why) {
+    return publish(from, to, why, false);
+}
+
+bool move_new(const std::string &from, const std::string &to, std::string *why) {
+    return publish(from, to, why, true);
 }
 
 bool FileLock::take(const std::string &file, bool &busy, std::string &why) {

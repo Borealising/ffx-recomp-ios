@@ -1079,6 +1079,15 @@ fn page16_y(y: u32, sw: bool) -> u32 {
     return b | (((y & 7u) >> 1u) << 6u) | ((y & 1u) << 3u);
 }
 
+// A 16-bit sample with texture alpha disabled and no snapshot. Expand RGB
+// directly for the same bilinear interpolation, avoiding the packed round trip.
+fn tap16rgb(a: u32, k: u32) -> vec4<f32> {
+    let word = (a & 0x3FFFFFu) >> 2u;
+    let raw = atomicLoad(&vram[word * SCALE * SCALE + k]);
+    let c = raw >> ((a & 2u) * 8u);
+    return vec4<f32>(vec4<u32>((c & 31u) << 3u, ((c >> 5u) & 31u) << 3u, ((c >> 10u) & 31u) << 3u, 0u));
+}
+
 // tap32 for a 16-bit texel at byte `a` of graphics memory (the snapshot when the batch draws over it)
 fn tap16(s: Setup, a: u32, k: u32) -> u32 {
     let word = (a & 0x3FFFFFu) >> 2u;
@@ -1185,17 +1194,45 @@ fn sample_contour(s: Setup, x0: i32, y0: i32, fx: f32, fy: f32, k: u32) -> u32 {
     var curve = vec4<f32>(0.0);
     var lo = vec4<f32>(1e9);
     var hi = vec4<f32>(-1e9);
-    for (var j = 0; j < 4; j = j + 1) {
-        var row = vec4<f32>(0.0);
-        for (var i = 0; i < 4; i = i + 1) {
-            let c = contour_tap(s, x0 - 1 + i, y0 - 1 + j, k);
-            row = row + c * wx[i];
-            if ((i == 1 || i == 2) && (j == 1 || j == 2)) {
-                lo = min(lo, c);
-                hi = max(hi, c);
+    // The 16 decoded taps share four X and four Y coordinates. Apply the
+    // same clamps, wrap modes and decoded bounds as contour_tap/fetch_at
+    // once per axis and keep the original row order. Restrict to 4x:
+    // at 3x the Metal compiler rounded a few colour channels differently.
+    if (SCALE == 4u && V_DEC && s.dec != 0xFFFFFFFFu) {
+        let offset = vec4<i32>(-1, 0, 1, 2);
+        let cx = clamp(vec4<i32>(x0) + offset, vec4<i32>(contour_lo.x), vec4<i32>(max(contour_lo.x, contour_hi.x)));
+        let cy = clamp(vec4<i32>(y0) + offset, vec4<i32>(contour_lo.y), vec4<i32>(max(contour_lo.y, contour_hi.y)));
+        let xs = vec4<u32>(texel_x(s, cx.x), texel_x(s, cx.y), texel_x(s, cx.z), texel_x(s, cx.w));
+        let ys = vec4<u32>(texel_y(s, cy.x), texel_y(s, cy.y), texel_y(s, cy.z), texel_y(s, cy.w));
+        let skip = (s.dec >> 28u) & 7u;
+        let row_offsets = vec4<u32>(s.dec & 0x0FFFFFFFu) + (ys << vec4<u32>(s.tw + skip));
+        let limit = arrayLength(&decoded) - 1u;
+        for (var j = 0; j < 4; j = j + 1) {
+            let start = row_offsets[j];
+            let a = premul(decoded[min(start + xs.x, limit)]);
+            let b = premul(decoded[min(start + xs.y, limit)]);
+            let c = premul(decoded[min(start + xs.z, limit)]);
+            let d = premul(decoded[min(start + xs.w, limit)]);
+            let row = ((a * wx.x + b * wx.y) + c * wx.z) + d * wx.w;
+            if (j == 1 || j == 2) {
+                lo = min(lo, min(b, c));
+                hi = max(hi, max(b, c));
             }
+            curve = curve + row * wy[j];
         }
-        curve = curve + row * wy[j];
+    } else {
+        for (var j = 0; j < 4; j = j + 1) {
+            var row = vec4<f32>(0.0);
+            for (var i = 0; i < 4; i = i + 1) {
+                let c = contour_tap(s, x0 - 1 + i, y0 - 1 + j, k);
+                row = row + c * wx[i];
+                if ((i == 1 || i == 2) && (j == 1 || j == 2)) {
+                    lo = min(lo, c);
+                    hi = max(hi, c);
+                }
+            }
+            curve = curve + row * wy[j];
+        }
     }
     let span = hi - lo;
     let t = clamp((curve - lo) / max(span, vec4<f32>(1e-3)), vec4<f32>(0.0), vec4<f32>(1.0));
@@ -1284,6 +1321,13 @@ fn sample_upscaled(s: Setup, uin: f32, vin: f32) -> u32 {
         let kb = u32(x1 - tx1 * n);
         let ra = u32(y0 - ty0 * n) * SCALE;
         let rb = u32(y1 - ty1 * n) * SCALE;
+        if (line_sweep() && !has(s, F_TCC) && snapshot_hi <= snapshot_lo) {
+            let fx = u - f32(x0);
+            let top = lerp4(tap16rgb(pxa + pya, ra + ka), tap16rgb(pxb + pya, ra + kb), fx);
+            let bottom = lerp4(tap16rgb(pxa + pyb, rb + ka), tap16rgb(pxb + pyb, rb + kb), fx);
+            let o = vec4<u32>(clamp(lerp4(top, bottom, v - f32(y0)) + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
+            return o.x | (o.y << 8u) | (o.z << 16u);
+        }
         return blend4(tap16(s, pxa + pya, ra + ka), tap16(s, pxb + pya, ra + kb), tap16(s, pxa + pyb, rb + ka), tap16(s, pxb + pyb, rb + kb), u - f32(x0), v - f32(y0));
     }
     return blend4(tap_upscaled(s, x0, y0), tap_upscaled(s, x0 + 1, y0), tap_upscaled(s, x0, y0 + 1), tap_upscaled(s, x0 + 1, y0 + 1), u - f32(x0), v - f32(y0));
@@ -1312,7 +1356,18 @@ override LAYER_ONLY: bool = false;
 // reading or writing the picture, and raster adds the sum to it once (add_end): the picture ends the same whatever the order, so the shapes of a
 // long list are shared among workgroups that draw the same tile at the same time.
 override ADD_ONLY: bool = false;
+fn line_sweep() -> bool {
+    return ADD_ONLY && V_LINE && !V_TRI && !V_SPRITE && V_TEX && V_UPSCALED && !V_DEC &&
+        !HAS_MIP && (SCALE == 3u || SCALE == 4u) && TILE == 16u && ROWS == 16u && SMOOTH_LINES && !STRIPS && !SPLIT;
+}
+
 var<private> add_sum: vec3<i32> = vec3<i32>(0);
+// Only the colour contribution can be shared. The geometry, scissor and
+// depth tests in shade_at and plot still run on each destination sample.
+var<private> reuse_line: bool = false;
+var<private> line_ready: bool = false;
+var<private> line_colour: vec3<i32> = vec3<i32>(0);
+
 fn add_end(l: Loc, k: u32) {
     let sum = vec3<u32>(min(add_sum, vec3<i32>(255)));
     if (all(sum == vec3<u32>(0u))) {
@@ -1834,7 +1889,7 @@ var<private> pix_zl: Loc;
 var<private> half_under: u32 = 0u;
 var<private> half_lines: u32 = 0u;
 
-fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
+fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr, filtered: bool, texel: u32) {
     if (x < s.scax0 || x > s.scax1 || y < s.scay0 || y > s.scay1) {
         return;
     }
@@ -1903,6 +1958,10 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
         fb_read = true;
     }
 
+    if (line_sweep() && line_ready) {
+        add_sum = line_colour;
+        return;
+    }
     var r = i32(at.r);
     var g = i32(at.g);
     var b = i32(at.b);
@@ -1927,7 +1986,9 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
             v = nv * f32(1u << s.th);
         }
         var t = 0u;
-        if (LAYER_ONLY) {
+        if (filtered) {
+            t = texel;
+        } else if (LAYER_ONLY) {
             t = sample_layer(s, u, v, k);
         } else {
         // One level (two when *_MIPMAP_LINEAR blends): without mipmap words that is level 0 with the setup as it is, as before.
@@ -2102,6 +2163,10 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
                 cc = a;
             }
             add_sum = add_sum + ((vec3<i32>(r, g, b) * cc) >> vec3<u32>(select(7u, 8u, half_strength)));
+            if (line_sweep() && reuse_line) {
+                line_colour = add_sum;
+                line_ready = true;
+            }
         }
         return;
     }
@@ -2688,7 +2753,7 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
                 var ltex = weighted2(le0, le1, t);
                 ltex.w = lerp1(le0.w, le1.w, t);
                 at = Attr(lc.x, lc.y, lc.z, lc.w, ltex.x, ltex.y, ltex.z, ltex.w, z_at(p, fat(p + 25u) * t));
-                plot(s, x, y, k, at);
+                plot(s, x, y, k, at, false, 0u);
                 return;
             }
             var guess = 0;
@@ -2736,7 +2801,7 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             at = Attr(c.x, c.y, c.z, c.w, t.x, t.y, t.z, t.w, data[p + 24u]);
         }
     }
-    plot(s, x, y, k, at);
+    plot(s, x, y, k, at, false, 0u);
 }
 
 @compute @workgroup_size(64)
@@ -2837,6 +2902,159 @@ fn may_cover(p: u32, px: f32, py: f32) -> bool {
     return s0 >= -0.001 && s1 >= -0.001 && c2 >= -0.001;
 }
 
+fn zoom_x(s: Setup, x: i32) -> u32 {
+    let t = texel_x(s, x);
+    return (t >> 6u) * 2048u + spread_x(t);
+}
+
+fn zoom_word(s: Setup, w: u32, k: u32) -> vec4<f32> {
+    let word = w & 0xFFFFFu;
+    var sample = 0u;
+    if (in_snapshot(word)) {
+        sample = scratch[(word - snapshot_lo) * SCALE * SCALE + k];
+    } else {
+        sample = atomicLoad(&vram[word * SCALE * SCALE + k]);
+    }
+    let rgb = sample & 0xFFFFFFu;
+    let alpha = select(s.ta0, 0u, has(s, F_AEM) && rgb == 0u);
+    return unpack4(select(sample, rgb | (alpha << 24u), s.tpsm == 1u));
+}
+
+// A 16x16 output tile samples at most 24 distinct rows of a near-1:1
+// framebuffer copy. Cache the horizontal tent once per column and row.
+var<workgroup> zoom_rows: array<vec4<f32>, 384>;
+
+fn sprite_uv(s: Setup, p: u32, position: vec2<f32>) -> vec2<f32> {
+    let a = vertex_tex(p, 0u);
+    let b = vertex_tex(p, 1u);
+    let offset = vec2<f32>(fat(p + 4u), fat(p + 5u));
+    let extent = vec2<f32>(fat(p + 6u), fat(p + 7u));
+    let t = (position - offset) / extent;
+    var uv = vec2<f32>(lerp1(a.x, b.x, t.x), lerp1(a.y, b.y, t.y));
+    if (has(s, F_FST)) {
+        uv = uv * 0.0625;
+    } else {
+        uv = uv / select(b.z, 1.0, b.z == 0.0) * vec2<f32>(f32(1u << s.tw), f32(1u << s.th));
+    }
+    return uv;
+}
+
+fn zoom_uv(s: Setup, p: u32, pos: vec2<u32>) -> vec2<f32> {
+    let pixel = vec2<f32>(pos / SCALE) + vec2<f32>(pos % SCALE) / f32(SCALE);
+    let center = pixel + vec2<f32>(0.5 / f32(SCALE) - 0.5);
+    return sprite_uv(s, p, center) * f32(SCALE) - vec2<f32>(0.5);
+}
+
+// Use the same tent as sample_scaled. All integer weighted sums fit exactly
+// in f32. Combining the bilinear weights can move a final rounding by 1.
+fn zoom_tent(a: vec4<f32>, b: vec4<f32>, c: vec4<f32>, d: vec4<f32>,
+             e: vec4<f32>, f: vec4<f32>, g: vec4<f32>, h: vec4<f32>, weight: f32) -> vec4<f32> {
+    if (SCALE == 3u) {
+        return lerp4(a + 2.0 * b + 3.0 * c + 2.0 * d + e,
+                     b + 2.0 * c + 3.0 * d + 2.0 * e + f, weight);
+    }
+    return lerp4(a + 2.0 * b + 3.0 * c + 4.0 * d + 3.0 * e + 2.0 * f + g,
+                 b + 2.0 * c + 3.0 * d + 4.0 * e + 3.0 * f + 2.0 * g + h, weight);
+}
+
+fn zoom_tile(pos: vec2<u32>, lid: vec2<u32>) -> u32 {
+    let s = load_setup(prm(2u));
+    let p = prm(1u);
+    let uv = zoom_uv(s, p, pos);
+    let n = i32(SCALE);
+    let x0 = i32(floor(uv.x)) + 1 - n;
+    let y0 = i32(floor(zoom_uv(s, p, pos - lid).y)) + 1 - n;
+    // The first tap can precede texel zero. Divide towards negative infinity.
+    let tx = select(x0 / n, (x0 - n + 1) / n, x0 < 0);
+    let ax = zoom_x(s, tx);
+    let bx = zoom_x(s, tx + 1);
+    let cx = zoom_x(s, tx + 2);
+    let start = u32(x0 - tx * n);
+    let x1w = select(ax, bx, start + 1u >= SCALE);
+    let x2w = select(ax, bx, start + 2u >= SCALE);
+    let x3w = select(ax, bx, start + 3u >= SCALE);
+    let x4w = select(bx, cx, start + 4u >= 2u * SCALE);
+    let x5w = select(bx, cx, start + 5u >= 2u * SCALE);
+    for (var i = lid.y; i < 16u + 2u * SCALE; i = i + 16u) {
+        let y = y0 + i32(i);
+        let ty = select(y / n, (y - n + 1) / n, y < 0);
+        let t = texel_y(s, ty);
+        let line = (s.tf.base >> 2u) + (t >> 5u) * s.tf.per_row * 2048u + spread_y(t);
+        let k = u32(y - ty * n) * SCALE;
+        let c0 = zoom_word(s, line + ax, k + start);
+        let c1 = zoom_word(s, line + x1w, k + (start + 1u) % SCALE);
+        let c2 = zoom_word(s, line + x2w, k + (start + 2u) % SCALE);
+        let c3 = zoom_word(s, line + x3w, k + (start + 3u) % SCALE);
+        let c4 = zoom_word(s, line + x4w, k + (start + 4u) % SCALE);
+        let c5 = zoom_word(s, line + x5w, k + (start + 5u) % SCALE);
+        var c6 = vec4<f32>(0.0);
+        var c7 = vec4<f32>(0.0);
+        if (SCALE == 4u) {
+            c6 = zoom_word(s, line + select(bx, cx, start >= 2u), k + (start + 6u) % 4u);
+            c7 = zoom_word(s, line + select(bx, cx, start >= 1u), k + (start + 7u) % 4u);
+        }
+        zoom_rows[i * 16u + lid.x] = zoom_tent(c0, c1, c2, c3, c4, c5, c6, c7, fract(uv.x));
+    }
+    workgroupBarrier();
+    let index = i32(floor(uv.y)) + 1 - n - y0;
+    // zoom_copy limits the step to 1.049, so fifteen steps advance
+    // at most sixteen whole source samples, including the starting fraction.
+    let row = u32(clamp(index, 0, 16)) * 16u + lid.x;
+    let z0 = zoom_rows[row + 0u];
+    let z1 = zoom_rows[row + 16u];
+    let z2 = zoom_rows[row + 32u];
+    let z3 = zoom_rows[row + 48u];
+    let z4 = zoom_rows[row + 64u];
+    let z5 = zoom_rows[row + 80u];
+    var z6 = vec4<f32>(0.0);
+    var z7 = vec4<f32>(0.0);
+    if (SCALE == 4u) {
+        z6 = zoom_rows[row + 96u];
+        z7 = zoom_rows[row + 112u];
+    }
+    let acc = zoom_tent(z0, z1, z2, z3, z4, z5, z6, z7, fract(uv.y));
+    let o = vec4<u32>(clamp(acc / f32(n * n * n * n) + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
+    return o.x | (o.y << 8u) | (o.z << 16u) | (o.w << 24u);
+}
+
+// One sprite fills the batch. Cooperate before clipping so
+// even the edge tiles reach the barrier with the full workgroup.
+@compute @workgroup_size(16, 16)
+fn raster_zoom(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let group = wid.x + wid.y * 1024u;
+    if (group >= prm(3u)) { return; }
+    let origin = data[prm(0u) + group * 2u];
+    let pos = vec2<u32>(origin & 0xFFFFu, origin >> 16u) * 16u + lid.xy;
+    snapshot_lo = prm(5u);
+    snapshot_hi = prm(6u);
+    snapshot_stride = max(prm(7u), 1u);
+    snapshot_run = prm(8u);
+    snapshot_inv = 1.0 / f32(snapshot_stride);
+    var texel = 0u;
+    if (prm(12u) == 0u) { texel = zoom_tile(pos, lid.xy); }
+    let p = prm(1u);
+    let x = pos.x / SCALE;
+    let y = pos.y / SCALE;
+    let lo = data[p + 2u];
+    let hi = data[p + 3u];
+    if (x < (lo & 0xFFFFu) || y < (lo >> 16u) || x > (hi & 0xFFFFu) || y > (hi >> 16u)) { return; }
+    let start = vec2<f32>(fat(p + 4u), fat(p + 5u));
+    let end = start + vec2<f32>(fat(p + 6u), fat(p + 7u));
+    let xy = vec2<f32>(f32(x), f32(y));
+    if (any(xy < min(start, end)) || any(xy >= max(start, end))) { return; }
+    let s = load_setup(prm(2u));
+    let k = (pos.y % SCALE) * SCALE + pos.x % SCALE;
+    if (prm(12u) != 0u) {
+        let uv = sprite_uv(s, p, xy);
+        texel = fetch(s, nearest(uv.x), nearest(uv.y), k);
+    }
+    pix_fl = addr(s.ff, x, y);
+    pix_zl = addr(s.zf, x, y);
+    let c = vertex_attr(p, 1u);
+    let a = Attr(c.x, c.y, c.z, c.w, 0.0, 0.0, 1.0, vertex_tex(p, 1u).w, data[p + 24u]);
+    plot(s, i32(x), i32(y), k, a, true, texel);
+}
+
 @compute @workgroup_size(TILE, ROWS)
 fn raster(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let group = wid.x + wid.y * 1024u;
@@ -2879,6 +3097,74 @@ fn raster(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) l
     // (the effects batches have about one set-up for every two shapes anyway). Only the pixel's places in the frame and the depth buffer
     // (pix_fl, pix_zl) are kept from one set-up to the next.
     var last_setup = 0xFFFFFFFFu;
+    if (line_sweep()) {
+        // Each row takes a different additive line or point. Each lane takes a
+        // major-axis sample, then walks only the width covered inside this tile.
+        // The same pixel can be reached by several lanes, so each accepted
+        // sample uses add_end's saturating atomic update. No depth writes.
+        let tile_base = vec2<u32>(origin & 0xFFFFu, origin >> 16u) * TILE;
+        for (var i = lid.y; i < count; i = i + ROWS) {
+            let h = first + i;
+            let p = prims + ((data[lists + (h >> 1u)] >> ((h & 1u) * 16u)) & 0xFFFFu) * PRIM_WORDS;
+            let info = data4[p / 4u];
+            let low = vec2<u32>(info.z & 0xFFFFu, info.z >> 16u);
+            let high = vec2<u32>(info.w & 0xFFFFu, info.w >> 16u);
+            let line_kind = (info.y & 255u) == 2u;
+            var horizontal = true;
+            var n0 = 0.0;
+            var major = tile_base.x + lid.x;
+            if (line_kind) {
+                let xy = bitcast<vec4<f32>>(data4[p / 4u + 1u]);
+                let d = xy.zw - xy.xy;
+                horizontal = abs(d.x) >= abs(d.y);
+                let m0 = select(xy.y, xy.x, horizontal) + 0.5;
+                let dm = select(d.y, d.x, horizontal);
+                let len = abs(dm);
+                major = select(tile_base.y, tile_base.x, horizontal) + lid.x;
+                let qm = f32(major / SCALE) + f32(major % SCALE) / f32(SCALE) + 0.5 / f32(SCALE);
+                let along = select(qm - m0, -(qm - m0), dm < 0.0);
+                if (along < -0.5 || along >= max(len, 1.0) - 0.5) { continue; }
+                var u = 0.0;
+                if (len > 0.0) { u = clamp(along / len, 0.0, 1.0); }
+                n0 = select(xy.x, xy.y, horizontal) + 0.5 + select(d.x, d.y, horizontal) * u;
+            } else {
+                n0 = f32(data[p + 5u]) + 0.5;
+                if (major / SCALE != data[p + 4u]) { continue; }
+            }
+            // As in may_cover, keep a margin around the half-open line.
+            // shade_at applies the ordinary coverage rule at either edge.
+            let minor0 = i32(select(tile_base.x, tile_base.y, horizontal));
+            let n_min = max(minor0, i32(ceil((n0 - 0.501) * f32(SCALE) - 0.5)));
+            let n_max = min(minor0 + i32(TILE), i32(ceil((n0 + 0.501) * f32(SCALE) - 0.5)));
+            if (n_min >= n_max) { continue; }
+            let s = load_setup(setups + info.x * SETUP_WORDS);
+            // The interpolant is a function of the major coordinate alone. Only
+            // sample_upscaled ignores the destination subpixel k for this texture.
+            reuse_line = (info.y & 0x100u) != 0u && has(s, F_BILINEAR) && mode(s, 28u, 2u) < 2u;
+            line_ready = false;
+            for (var n = n_min; n < n_max; n = n + 1) {
+                let sample_xy = select(vec2<u32>(u32(n), major), vec2<u32>(major, u32(n)), horizontal);
+                let pix = sample_xy / SCALE;
+                if (any(pix < low) || any(pix > high)) { continue; }
+                let uv = vec2<f32>(pix) + vec2<f32>(sample_xy % SCALE) / f32(SCALE);
+                let slot = (sample_xy.y % SCALE) * SCALE + sample_xy.x % SCALE;
+                // setup_adds guarantees PSMCT24. The 24- and 32-bit depth
+                // formats share the page and differ only in block order.
+                let page = ((pix.x >> 6u) + (pix.y >> 5u) * s.ff.per_row) * 2048u;
+                let word = spread_x(pix.x) | spread_y(pix.y);
+                pix_fl = Loc(((s.ff.base >> 2u) + page + word) & 0xFFFFFu, 0u, 0xFFFFFFu);
+                if (s.zpsm == PSMZ24 || s.zpsm == PSMZ32) {
+                    pix_zl = Loc(((s.zf.base >> 2u) + page + (word ^ 0x600u)) & 0xFFFFFu, 0u, s.zf.mask);
+                } else {
+                    pix_zl = addr(s.zf, pix.x, pix.y);
+                }
+                add_sum = vec3<i32>(0);
+                shade_at(p, s, i32(pix.x), i32(pix.y), slot, uv.x, uv.y);
+                add_end(pix_fl, slot);
+            }
+        }
+        return;
+    }
     if (ADD_ONLY) {
         var i = 0u;
         while (i < count) {

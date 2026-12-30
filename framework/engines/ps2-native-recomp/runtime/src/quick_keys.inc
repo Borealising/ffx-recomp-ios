@@ -140,8 +140,8 @@ fs::path with_suffix(fs::path p, const char *suffix) {
 // The finished file appears in one step (os::replace_file in ps2/os.hpp): the bytes go to "<file>.tmp", are forced to the disk, and
 // the finished file then replaces the target, with a few retries when a virus scanner holds it for a moment. A reader (F8, another
 // program) never sees half a file, and a crash in the middle leaves no broken state behind.
-bool write_whole(const fs::path &target, const void *data, std::size_t size, std::string &why) {
-    return os::replace_file(os::utf8(target), data, size, &why);
+bool write_whole(const fs::path &target, const void *data, std::size_t size, std::string &why, bool create_only = false) {
+    return os::replace_file(os::utf8(target), data, size, &why, create_only);
 }
 
 // A quick load stops the game. Size the buffer once using the open file,
@@ -742,10 +742,17 @@ std::vector<fs::path> quick_states(bool pruning = false) {
 
 // keeps the newest kKeepQuick quick saves; each one's card copy goes with it. Also clears the half-written files that a run which
 // was ended in the middle of a write left behind (this runs on the writing thread, so none of them is being written now).
-void prune() {
+void prune(const fs::path &published) {
     const auto dir = states_dir();
     if (!quick_path_ok(dir)) return;
     std::vector<fs::path> all = quick_states(true);
+    if (!published.empty()) {
+        // After an import or clock correction every older entry may have a
+        // later mtime. Never delete the save we are about to report as saved.
+        const auto fresh = std::find(all.begin(), all.end(), published);
+        if (fresh == all.end()) return;
+        std::rotate(fresh, fresh + 1, all.end());
+    }
     std::error_code error;
     for (std::size_t i = 0; i + kKeepQuick < all.size(); ++i) {
         if (!fs::remove(all[i], error)) continue;
@@ -765,10 +772,23 @@ void prune() {
 }
 
 std::string unique_name(const fs::path &dir, const std::string &name) {
-    std::error_code error;
-    std::string candidate = name;
-    for (int n = 2; fs::exists(dir / (candidate + ".state"), error) && n < 100; ++n) candidate = name + "_" + std::to_string(n);
-    return candidate;
+    // Orphaned card copies can be the last usable backup after restoring
+    // a folder in Files. Do not pair them with an unrelated new state.
+    for (unsigned n = 1; n <= 100; ++n) {
+        const std::string candidate = n == 1 ? name : name + "_" + std::to_string(n);
+        const auto file = dir / (candidate + ".state");
+        bool free = true;
+        for (const char *suffix : {"", ".ps2", ".thumb", ".inputs", ".prev.inputs", ".inputs.ps2", ".prev.inputs.ps2"}) {
+            std::error_code error;
+            if (fs::symlink_status(with_suffix(file, suffix), error).type() != fs::file_type::not_found) {
+                if (error) return {};
+                free = false;
+                break;
+            }
+        }
+        if (free) return candidate;
+    }
+    return {};
 }
 
 // A picker can stay open while Files edits or replaces a save, even preserving
@@ -890,7 +910,12 @@ void save(const std::string &stem) {
     std::error_code error;
     fs::create_directories(dir, error);
     if (error) {
-        notice(4, "Could not save: no folder " + os::utf8(dir));
+        notice(4, "Could not save. Check the quick save folder.");
+        return;
+    }
+    const std::string name = unique_name(dir, stem);
+    if (name.empty()) {
+        notice(4, "Could not save. No free quick save name.");
         return;
     }
     state::Writer w;
@@ -909,7 +934,6 @@ void save(const std::string &stem) {
     }
     g_tries[0] = 0;
     persist_camera(w);
-    const std::string name = unique_name(dir, stem);
     std::vector<std::uint8_t> card;
     const bool copy_card = memory_card_image(card, true) || !g_options.memcard_path.empty();
     const fs::path file = dir / (name + ".state");
@@ -929,22 +953,26 @@ void save(const std::string &stem) {
             return;
         }
         later.reset();
-        if (!write_whole(file, bytes.data(), bytes.size(), why)) {
+        if (!quick_path_ok(file.parent_path())) {
+            notice(4, "Could not save. Check the quick save folder.");
+            return;
+        }
+        if (!write_whole(file, bytes.data(), bytes.size(), why, true)) {
             notice(4, "Could not save (F5): " + why);
             return;
         }
         // Keep the usable state, but never retire an older backup on a
         // partial save. A session with no card configured needs no copy.
-        if (copy_card && (card.empty() || !write_whole(with_suffix(file, ".ps2"), card.data(), card.size(), why))) {
+        if (copy_card && (card.empty() || !write_whole(with_suffix(file, ".ps2"), card.data(), card.size(), why, true))) {
             std::fprintf(stderr, "[keys] the card copy was not written: %s\n", card.empty() ? "card unavailable" : why.c_str());
             notice(4, "Quick save created. Memory card backup failed. Check free space.");
             return;
         }
         if ((shot_here || wait_picture(shot, shot_w, shot_h, 1500)) && !shot.empty() && shot_w && shot_h && shot.size() >= static_cast<std::size_t>(shot_w) * shot_h) {
             const std::vector<std::uint8_t> thumb = make_thumb(shot, shot_w, shot_h);
-            if (!write_whole(with_suffix(file, ".thumb"), thumb.data(), thumb.size(), why)) std::fprintf(stderr, "[keys] the quick save's picture was not written: %s\n", why.c_str());
+            if (!write_whole(with_suffix(file, ".thumb"), thumb.data(), thumb.size(), why, true)) std::fprintf(stderr, "[keys] the quick save's picture was not written: %s\n", why.c_str());
         }
-        prune();
+        prune(file);
         std::fprintf(stderr, "[state] quick save %s (%s)\n", os::utf8(file).c_str(), megabytes(bytes.size()).c_str());
         notice(1, "Saved (F5)");
     });

@@ -23,6 +23,8 @@ compile=(xcrun clang++ -std=c++20 -O2 -ffp-contract=off -I"$engine/host" -I"$eng
 echo "Touch and controller input passed"
 "${compile[@]}" -fsyntax-only ios/tests/picture.cpp
 echo "Render limits and filter combinations passed"
+"${compile[@]}" -I"$engine/runtime/src" ios/tests/hardware_rules.cpp -o "$tests/check-hardware-rules"
+"$tests/check-hardware-rules"
 "${compile[@]}" ios/tests/performance.cpp -o "$tests/check-performance"
 "$tests/check-performance"
 "${compile[@]}" ios/tests/effect_inventory.cpp -o "$tests/check-effect-inventory"
@@ -44,9 +46,10 @@ cmake -S "$engine" -B "$tests" -G 'Unix Makefiles' -DCMAKE_BUILD_TYPE=Release -D
 targets=(ps2icachetest ps2dispatchmoduletest ps2savetest ps2savenamestest ps2pacetest ps2mmitest ps2disclayerstest)
 cmake --build "$tests" --target "${targets[@]}" --parallel 4
 "${compile[@]}" ios/tests/static_dispatch.cpp "$tests/libps2runtime.a" -o "$tests/check-dispatch"
+"${compile[@]}" -I"$engine/runtime/src" ios/tests/card_recovery.cpp "$tests/libps2runtime.a" -o "$tests/check-card-recovery"
 "${compile[@]}" -I"$engine/runtime/src" ios/tests/quick_choice.cpp "$tests/libps2runtime.a" -o "$tests/check-quick-choice"
 "${compile[@]}" -I"$engine/runtime/src" ios/tests/aspect.cpp "$tests/libps2runtime.a" -o "$tests/check-aspect"
-for program in "${targets[@]}" check-dispatch check-quick-choice check-aspect; do
+for program in "${targets[@]}" check-dispatch check-card-recovery check-quick-choice check-aspect; do
     (cd "$tests" && "./$program" > "$program.log" 2>&1) || { echo "Failed. See $tests/$program.log"; exit 1; }
     echo "$program passed"
 done

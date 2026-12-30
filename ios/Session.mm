@@ -29,6 +29,7 @@
 namespace ps2::gs::gpu {
 void note_emulation_wait(double ms);
 void waits_ms(double (&out)[6]);
+bool hardware_counts(std::uint64_t &shapes, std::uint64_t &drawn, std::uint64_t &fallbacks);
 std::uint64_t surface_presents();
 void set_letters(int pick);
 bool letters_loaded();
@@ -84,6 +85,8 @@ ffx::performance::PresentTimes presentTimes;
 std::atomic<uint64_t> renderedSize{0};
 std::atomic<unsigned> actualScale{1}, requestedScale{0};
 std::atomic<int> cardResult{0};
+std::atomic<unsigned> selectedScale{0}, selectedText{0}, hwEnabled{0}, hwActive{0};
+std::atomic<uint64_t> hwShapes{0}, hwDrawn{0}, hwFallbacks{0};
 std::atomic<unsigned> saved{0}, loaded{0}, errors{0}, fallbacks{0}, scaleChanges{0};
 std::atomic<uint64_t> surfacePresents{0}, gpuMicroseconds{0};
 NSString *const scaleKey = @"InternalResolution";
@@ -143,6 +146,9 @@ void report(NSString *stage) {
         @"fallbacks":@(fallbacks.load()), @"switches":@(scaleChanges.load()), @"audio":@(delivered.load()), @"queued":@(audio.queued()),
         @"audioRequested":@(requestedAudio.load()), @"audioMissing":@(missingAudio.load()),
         @"segment":@(playSegment.load()), @"scale":@(actualScale.load()),
+        @"requestedScale":@(selectedScale.load()), @"textStyle":@(selectedText.load()),
+        @"hwEnabled":@(hwEnabled.load()), @"hwActive":@(hwActive.load()),
+        @"hwDrawn":@(hwDrawn.load()), @"hwShapes":@(hwShapes.load()), @"hwFallbacks":@(hwFallbacks.load()),
         @"selectedAspect":@(selected == ps2::aspect::Mode::wide9 ? 2 : selected == ps2::aspect::Mode::wide10 ? 1 : 0),
         @"expandedRequested":@(int(ps2::aspect::expanded(request))),
         @"expandedActive":@(int(ps2::aspect::expanding.load())),
@@ -261,6 +267,18 @@ bool configure(FFXDisc *disc, unsigned scale, unsigned filters, int textStyle) {
     setenv("PS2_HD_LETTERS", textStyle == 2 ? "slim" : textStyle ? "1" : "0", 1);
     if (textStyle) setenv("PS2_HD_LETTERS_FILE", letters.fileSystemRepresentation, 1);
     ps2::gs::gpu::set_letters(textStyle);
+    // The trial takes ownership of render targets at one scale. Keep Auto,
+    // 5x and HD lettering on the existing path during the comparison.
+    const bool trial = hwEnabled.load() && selectedScale.load() == scale &&
+        ffx::picture::canTryHardware(scale, textStyle, os_proc_available_memory());
+    selectedText.store(textStyle);
+    setenv("PS2_GPU_HW", trial ? "1" : "0", 1);
+    if (trial) {
+        setenv("PS2_GPU_HW_CAP_MB", "192", 1);
+        setenv("PS2_GPU_HW_ASYNC", "0", 0);
+        setenv("PS2_GPU_HW_SWITCH_MIN", "0", 0);
+        setenv("PS2_GPU_HW_INDEP_MAX", "all", 0);
+    }
     rule("PS2_WIDE_RULES", @"rules");
     setenv("PS2_WIDE_HUD_TBP", "3200-3FFF", 1);
     // Set the launch OSD once. Subsequent iOS changes travel through
@@ -373,6 +391,7 @@ void updateAudio(AVAudioEngine *engine) {
 @synthesize smoothEdges = _smoothEdges, showStats = _showStats;
 @synthesize textStyle = _textStyle;
 @synthesize nativeText = _nativeText;
+@synthesize hardwareRenderer = _hardwareRenderer;
 @synthesize aspect = _aspect;
 @synthesize expandView = _expandView;
 
@@ -432,6 +451,8 @@ void updateAudio(AVAudioEngine *engine) {
             const char *text = getenv("FFX_TEST_TEXT");
             _textStyle = text ? std::clamp(atoi(text), 0, 2) : 0;
             _nativeText = getenv("FFX_TEST_NATIVE_TEXT") != nullptr;
+            const char *hw = getenv("FFX_TEST_HW");
+            _hardwareRenderer = hw && !strcmp(hw, "1") && self.canTryHardware;
             _upscaler = FFXUpscaler(ffx::picture::restore(value ? atoi(value) : -1,
                                                          getenv("FFX_TEST_SHARP") != nullptr, _metalFXAvailable));
         }
@@ -452,6 +473,8 @@ void updateAudio(AVAudioEngine *engine) {
     if (![_renderScales containsObject:@(value)]) return;
     if (_renderScale == value) return;
     _renderScale = value;
+    selectedScale.store(unsigned(value));
+    if (!self.ready && !self.canTryHardware) _hardwareRenderer = NO;
     if (!testing()) {
         [NSUserDefaults.standardUserDefaults setInteger:value forKey:scaleKey];
         if (value == 1 && _upscaler != FFXUpscalerMetalFX)
@@ -504,11 +527,20 @@ void updateAudio(AVAudioEngine *engine) {
     if (!testing()) [NSUserDefaults.standardUserDefaults setBool:value forKey:statsKey];
 }
 - (NSString *)upscalerName { return FFXUpscalerName(_upscaler); }
+- (BOOL)canTryHardware {
+    return ffx::picture::canTryHardware(unsigned(_renderScale), int(_textStyle), os_proc_available_memory());
+}
+- (void)setHardwareRenderer:(BOOL)value {
+    if (!self.ready) _hardwareRenderer = value && self.canTryHardware;
+}
+- (BOOL)hardwareActive { return hwActive.load() != 0; }
 - (BOOL)hdTextLoaded { return ps2::gs::gpu::letters_loaded(); }
 - (void)setTextStyle:(NSInteger)style {
     if (style < 0 || style > 2 || style == _textStyle) return;
     if (self.ready && !self.hdTextLoaded) return;
     _textStyle = style;
+    selectedText.store(unsigned(style));
+    if (!self.ready && style) _hardwareRenderer = NO;
     if (!testing()) [NSUserDefaults.standardUserDefaults setInteger:style forKey:textKey];
     if (self.ready) {
         ps2::gs::gpu::set_letters(int(style));
@@ -812,7 +844,16 @@ void updateAudio(AVAudioEngine *engine) {
                 // A consumed display request may have skipped a duplicate
                 // frame or failed to acquire a drawable. Count actual presents.
                 surfacePresents.store(frame.surface_presents);
-                if (testing()) gpuMicroseconds.store(uint64_t(std::max(0.0, ps2::gpu_busy_ms()) * 1000));
+                if (testing()) {
+                    gpuMicroseconds.store(uint64_t(std::max(0.0, ps2::gpu_busy_ms()) * 1000));
+                }
+                if (hwEnabled.load()) {
+                    std::uint64_t shapes, drawn, rejected;
+                    hwActive.store(ps2::gs::gpu::hardware_counts(shapes, drawn, rejected));
+                    hwShapes.store(shapes);
+                    hwDrawn.store(drawn);
+                    hwFallbacks.store(rejected);
+                }
                 if (!frame.surface_presents) continue;
                 if (actualScale.exchange(frame.scale) != frame.scale && renderedSize.load()) {
                     ++scaleChanges;
@@ -840,6 +881,9 @@ void updateAudio(AVAudioEngine *engine) {
     [self prepareSaves:disc];
     ps2::aspect::request.store(cameraMode(_aspect, _expandView));
     _layer = layer;
+    hwEnabled.store(_hardwareRenderer);
+    selectedScale.store(unsigned(_renderScale));
+    selectedText.store(unsigned(_textStyle));
     report(@"audio");
     if (!_renderScale && heatLevel() == ffx::picture::AdaptiveScale::Heat::critical) _targetScale = 1;
     const unsigned scale = unsigned(_targetScale);

@@ -1,5 +1,6 @@
 #include "gpu.hpp"
 #include "hwdraw.hpp"
+#include "hwdraw_check.hpp"
 #include "overlay.hpp"
 #include "spatial.hpp"
 #include "spatial_glyphs.hpp"
@@ -113,6 +114,8 @@ constexpr double kWideTaps = 1 << 20;  // texture reads (pixels of the boxes x t
 Mode g_mode = Mode::off;
 bool g_live = false;  // PS2_GPU_HW=1 (experimental, off by default; see the top of hwdraw.cpp): the plain shapes go through the card path
 std::uint64_t g_dispatches[kPipelines] = {}, g_submits = 0;
+std::uint64_t g_zoom_dispatches = 0;  // selected fast copy pipelines, for the renderer test
+std::uint64_t g_live_batches = 0;  // draws encoded outside g_commands, including draws without a VRAM write-back
 std::uint64_t g_trimmed_shapes = 0;  // shapes whose setup went without its mipmap words (mip_unused): they read level 0 with MMAG's filter anyway
 std::uint64_t g_mip_setups = 0, g_mip_shapes = 0, g_filter_setups = 0, g_filter_shapes = 0;  // the mipmaps line of stats(): setups and shapes that read levels above 0 / only pick the filter per pixel
 
@@ -220,7 +223,6 @@ WGPUComputePipeline g_raster_mip = nullptr;
 // The draw program for batches whose tile lists are kept per strip (PS2_GPU_STRIPS, STRIPS in gs.wgsl), plain and with mipmap levels (built with
 // g_raster_mip); nullptr without strips.
 WGPUComputePipeline g_raster_strips = nullptr, g_raster_strips_mip = nullptr;
-std::thread *g_raster_mip_thread = nullptr;  // never destroyed: a running thread's destructor at exit would end the program
 std::atomic<bool> g_raster_mip_ready{false};
 std::mutex g_raster_mip_lock;
 // Versions of the plain draw program by what a batch has (gs.wgsl V_TEX, V_SPRITE_TEX, V_TRI_2D, V_CELL, V_DEC, V_UPSCALED, V_TRI, V_LINE;
@@ -234,7 +236,7 @@ std::mutex g_raster_mip_lock;
 // A batch with a mipmap table has its versions too, built with HAS_MIP (slot key + kVariants): Final Fantasy X's full-screen
 // copies carry one (a linear magnification with a nearest reduction) and ran the plain mipmap program.
 constexpr int kVariantBits = 9, kVariants = 1 << kVariantBits, kVariantAll = kVariants - 1;
-constexpr int kVariantAdd = 2 * kVariants, kVariantLayer = 4 * kVariants, kVariantLight = 8 * kVariants, kVariantSlots = 16 * kVariants;  // slot key + kVariantAdd: for a batch that
+constexpr int kVariantAdd = 2 * kVariants, kVariantLayer = 4 * kVariants, kVariantLight = 8 * kVariants, kVariantZoom = 16 * kVariants, kVariantSlots = kVariantZoom + 1;  // slot key + kVariantAdd: for a batch that
 // only adds (only_adds); + kVariantLayer: for tiles that hold big 2D layers alone (layer_half); kVariantLight + kLight... bits: the light program (light_shape)
 constexpr std::uint32_t kLightTex = 1, kLightFog = 2, kLightMin = 4, kLightCells = 8, kLightRects = 16, kLightSprites = 32, kLightCopies = 64, kLightRaw = 128, kLightNear = 256, kLightBits = 511;  // (gs.wgsl L_TEX ...)
 constexpr std::uint32_t kLightOn = 0x4000u;     // Command::light, TileGroup::light: drawn by the light program
@@ -247,7 +249,6 @@ std::function<WGPUComputePipeline(int)> g_make_variant;   // the build's module 
 std::mutex g_variant_lock;
 std::condition_variable g_variant_cv;
 std::deque<int> g_variant_queue;
-bool g_variant_threads = false;            // started (variant_threads; they never end, as g_raster_mip_thread)
 std::atomic<unsigned> g_variant_gen{0};    // a new build of the programs (another scale): the versions of the old one are dropped
 // (read at the first draw, not at the program's start: env.txt beside keys.ini sets the PS2_ variables after that)
 bool variants_on() { static const bool on = [] { const char *v = std::getenv("PS2_GPU_VARIANTS"); return !(v && std::string(v) == "0"); }(); return on; }
@@ -279,6 +280,7 @@ struct Command {
     bool add = false;  // kRaster only: its shapes only add light (only_adds), and its long tile lists are shared out
     bool layer = false;  // kRaster only: big 2D layers alone (layer_half): drawn by their own program once it is built
     std::uint16_t light = 0;  // kRaster only: kLightOn | its bits: shapes of the plain kinds alone (light_shape): drawn by the light program once it is built
+    bool zoom = false;  // a single filtered framebuffer copy
 };
 
 // The variant thread runs below the normal priority: the versions are built beside the game, never in its way (21/12: built at the start
@@ -354,6 +356,34 @@ std::atomic<int> g_variant_building{0};   // being built just now (programs_buil
 std::function<void(int)> g_prepare;                 // (under g_variant_lock) compile_pipelines gives it
 std::atomic<int> g_preparing{0}, g_prepared{0};     // the resolution they are being compiled for (0: none); the last one they were
 std::atomic<std::int64_t> g_preparing_since{0};     // (ms)
+
+// The driver must outlive every pipeline compilation. In a short test the
+// last draw can finish before even the first mip pipeline. Construct these
+// after device creation, so on exit they join before the driver unloads.
+struct ShaderWorkers {
+    std::thread mip, prepare;
+    std::vector<std::thread> variants;
+    bool stopping = false;   // under g_variant_lock
+
+    ~ShaderWorkers() {
+        {
+            std::lock_guard<std::mutex> lock(g_variant_lock);
+            stopping = true;
+            ++g_variant_gen;
+            g_variant_queue.clear();
+        }
+        g_variant_cv.notify_all();
+        if (prepare.joinable()) prepare.join();
+        if (mip.joinable()) mip.join();
+        for (auto &t : variants) t.join();
+    }
+};
+
+ShaderWorkers &shader_workers() {
+    static ShaderWorkers workers;
+    return workers;
+}
+
 void ask_variant(int key, bool urgent = true) {
     bool expected = false;
     if (!g_variant_asked[static_cast<std::size_t>(key)].compare_exchange_strong(expected, true)) {
@@ -369,9 +399,9 @@ void ask_variant(int key, bool urgent = true) {
     std::lock_guard<std::mutex> lock(g_variant_lock);
     if (urgent) g_variant_queue.push_front(key);
     else g_variant_queue.push_back(key);
-    if (!g_variant_threads) {
-        g_variant_threads = true;
-        for (int i = 0, n = variant_threads(); i < n; ++i) std::thread([] {
+    auto &workers = shader_workers();
+    if (workers.variants.empty()) {
+        for (int i = 0, n = variant_threads(); i < n; ++i) workers.variants.emplace_back([&workers] {
             lower_this_thread();
             for (;;) {
                 int k;
@@ -379,7 +409,8 @@ void ask_variant(int key, bool urgent = true) {
                 unsigned gen;
                 {
                     std::unique_lock<std::mutex> l(g_variant_lock);
-                    g_variant_cv.wait(l, [] { return !g_variant_queue.empty(); });
+                    g_variant_cv.wait(l, [&] { return workers.stopping || !g_variant_queue.empty(); });
+                    if (workers.stopping) return;
                     k = g_variant_queue.front();
                     g_variant_queue.pop_front();
                     make = g_make_variant;
@@ -407,6 +438,11 @@ void ask_variant(int key, bool urgent = true) {
                 }
                 g_variant[static_cast<std::size_t>(k)].store(p, std::memory_order_release);
                 g_variant_done[static_cast<std::size_t>(k)].store(true, std::memory_order_release);
+                if (k == kVariantZoom) {
+                    std::fprintf(stderr, "[gpu] filtered copy program %s in %.0f ms\n", p ? "compiled" : "FAILED",
+                                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+                    continue;
+                }
                 if (k & kVariantLight) {
                     std::fprintf(stderr, "[gpu] light draw program version %02X%s %s in %.0f ms\n", k & kVariantAll, k & kVariantAdd ? " that only adds" : "", p ? "compiled" : "FAILED (the plain one goes on)",
                                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
@@ -419,7 +455,7 @@ void ask_variant(int key, bool urgent = true) {
                              p ? "compiled" : "FAILED (the plain one goes on)",
                              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
             }
-        }).detach();
+        });
     }
     g_variant_cv.notify_one();
 }
@@ -468,6 +504,20 @@ bool add_ready(std::uint16_t variant, bool mip) {
 // The program a draw command runs. A batch with a mipmap table runs the HAS_MIP program, and waits here, once, until it is built.
 WGPUComputePipeline pipeline_of(const Command &c) {
     if (c.pipeline != kRaster) return g_pipelines[c.pipeline];
+    if (c.zoom) {
+        WGPUComputePipeline pipeline = g_variant[kVariantZoom].load(std::memory_order_acquire);
+        if (!pipeline) {
+            ask_variant(kVariantZoom);
+            if (variants_wait()) {
+                while (!g_variant_done[kVariantZoom].load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                pipeline = g_variant[kVariantZoom].load(std::memory_order_acquire);
+            }
+        }
+        if (pipeline) {
+            ++g_zoom_dispatches;
+            return pipeline;
+        }
+    }
     bool light_coming = false;   // the light program is being built: until it is there, the version below if it is, or the plain program (the same picture), but that version is not asked for
     if (c.light) {
         const int slot = static_cast<int>(c.light & kLightBits) | kVariantLight | (c.add ? kVariantAdd : 0);
@@ -502,7 +552,7 @@ WGPUComputePipeline pipeline_of(const Command &c) {
         std::lock_guard<std::mutex> lock(g_raster_mip_lock);
         if (!g_raster_mip_ready.load(std::memory_order_acquire)) {
             const auto start = std::chrono::steady_clock::now();
-            if (g_raster_mip_thread && g_raster_mip_thread->joinable()) g_raster_mip_thread->join();
+            if (auto &mip = shader_workers().mip; mip.joinable()) mip.join();
             g_raster_mip_ready.store(true, std::memory_order_release);
             std::fprintf(stderr, "[gpu] waited %.0f ms for the mipmap draw program\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
         }
@@ -891,6 +941,7 @@ struct SetupCache {
     Range tex;
     int route = 0;  // hw::live_route of this setup: 0 painter, 1 card, 2 either
     int look = -1;  // hw::live_look of this setup
+    int alpha_limit = 255;
     bool waits = false;  // routed to the painter only because a pipeline was still being made: ask again when one finishes
     std::uint64_t ready_seen = 0;
 } g_setup_cache;
@@ -7415,6 +7466,23 @@ bool upscaled_copy(const std::uint32_t *rec, const std::uint32_t *setup) {
     return std::fabs(du) >= std::fabs(dx) * 0.9995f && std::fabs(dv) >= std::fabs(dy) * 0.9995f;
 }
 
+// A single axis-aligned sprite reading a zoomed 32-bit or 24-bit picture.
+// At 3x and 4x, a bilinear copy can share rows. STQ point copies use direct reads.
+// Keep a margin inside shade_at's near_x/near_y and outside its exact test.
+bool zoom_copy(const std::uint32_t *rec, const std::uint32_t *setup) {
+    if (rec[0] || !(setup[0] & 2u) || setup[14] > 1 || setup[24] != 0xFFFFFFFFu) return false;
+    const bool linear = setup[0] & 16384u;
+    if (rec[1] != (linear ? 1u | kUpscaledSource : 1u)) return false;
+    float dx, dy, du, dv;
+    sprite_size(rec, setup, dx, dy, du, dv);
+    if (!dx || !dy) return false;
+    const float sx = du / dx, sy = dv / dy;
+    // Point-sampled STQ copies of the same size are evaluated at whole
+    // texel positions. FST can trigger the separate photo-smoothing path.
+    if (!linear) return !(setup[0] & 16u) && sx >= 1.0f && sy >= 1.0f && sx < 1.05f && sy < 1.05f;
+    return sx > 0.951f && sx < 1.049f && sy > 0.951f && sy < 1.049f && (sx < 0.998f || sy < 0.998f);
+}
+
 // PS2_GPU_SPRITE_LOG=<n> (tests): the first n textured sprites from frame PS2_GPU_SPRITE_FRAME on, with their sizes in pixels and
 // texels, formats and flags (which of gs.wgsl's sprite paths they can take)
 void log_sprite(const std::uint32_t *rec, const std::uint32_t *setup) {
@@ -7954,7 +8022,7 @@ void plan_decodes(std::uint32_t prims) {
         }
     }
     if (!g_decode) return;
-    const bool many = prims > kDecodePrims, cache = g_dec_on && !hw::enabled();
+    const bool many = prims > kDecodePrims, cache = g_dec_on && !g_live && !(g_bench.configured && hw::enabled());
     // A batch of a few shapes that read a texture many times over decodes it as a big batch does (kWideTaps): Final Fantasy X's field
     // backgrounds are layers of two triangles of 512 x 448 with a 512 x 512 palette texture, read in place 3.7 ms a layer on an AMD chip
     // inside a Ryzen at 2x (three layers a picture in places, 23/12); decoded once and kept, they read one word a tap.
@@ -8364,8 +8432,26 @@ void finish_tiles(bool all) {
     while (tiles::Job *job = tiles::next_finished(all)) place_tiles(job);
 }
 
-// The tile helper may build the lists (tiles.hpp); see flush_batch.
-bool tiles_to_helper() { return tiles::threaded() && !g_live && !g_bench.capturing && !g_profile_out && !hw::enabled(); }
+// Capture needs the final offsets here. Normal draws can reserve a command
+// in order and have the tile helper fill the offsets in before submission.
+bool tiles_to_helper() {
+    if (!tiles::threaded() || g_bench.capturing || g_profile_out) return false;
+    if (!g_live) return !g_bench.configured || !hw::enabled();
+    static const bool on = os::env("PS2_GPU_HW_TILE_HELPER") != "0";
+    return on;
+}
+
+// Hardware and compute draws both invalidate scaled texture and depth data.
+// In this fork the high byte can also be referenced as a separate texture.
+void mark_drawn(const Batch &b) {
+    const auto mark = [](const Range &region, std::uint32_t format) {
+        mark_rendered(region);
+        mark_high(region, format);
+        if (g_dec_on) stamp_pages(region, true);
+    };
+    mark(pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy), b.fpsm);
+    if (b.zwrite) mark(pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy), b.zpsm);
+}
 
 void flush_batch() {
     Batch &b = g_batch;
@@ -8382,6 +8468,8 @@ void flush_batch() {
         hw::pal_write(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy);  // the palette record sees what this batch overwrites
         if (b.zwrite) hw::pal_write(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy);
         if (b.route == 1 && hw::live_batch(lb)) {
+            ++g_live_batches;
+            mark_drawn(b);
             reset_batch();
             return;
         }
@@ -8399,7 +8487,7 @@ void flush_batch() {
     if (add) ++g_add_batches;
     // The tile lists (tiles.cpp): which tiles every shape touches, and the table and lists the raster program reads. On a threaded run the helper builds them
     // while this thread goes on with the batch, and finish_tiles fills in what they are for (the numbers in the parameter record and the command) when they are
-    // done; else they are built here, as they always were. The card path and the replay capture (PS2_GPU_BENCH) want the numbers at once, so they build here.
+    // done; else they are built here, as they always were. The replay capture (PS2_GPU_BENCH) needs the numbers immediately.
     finish_tiles(false);
     // A big batch whose lists the helper started while it was drawn (draw, kStreamStep): it gets the last records now (unless the lists are now wanted at once).
     if (g_stream && !tiles_to_helper()) drop_stream();
@@ -8504,22 +8592,19 @@ void flush_batch() {
     } else {
         g_commands.push_back({kRaster, std::min(groups, 1024u), (groups + 1023) / 1024, param, mip_table, lists.strips || g_split, variant, add,
                               !add && !lists.strips && !g_split && variant != kVariantAll && variants_on() && g_batch_layers, static_cast<std::uint16_t>(light_offset ? g_batch_light : 0u)});
+        if (prims == 1 && (g_scale == 3 || g_scale == 4) && g_tile == 16 && !mip_table && !lists.strips && !g_split && !add &&
+            variants_on() && zoom_copy(b.prims.data(), b.setups.data())) {
+            static const bool share = os::env("PS2_GPU_ZOOM") != "0";
+            g_commands.back().zoom = share;
+            g_param_records[param][12] = (b.setups[0] & 16384u) ? 0u : 1u;
+        }
         g_shape_params.push_back(param);
     }
     if (job) {  // the helper has the records; the slots wait for its numbers
         job->param = param;
         job->command = static_cast<std::uint32_t>(g_commands.size() - 1);
     }
-    mark_rendered(pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy));
-    mark_high(pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy), b.fpsm);
-    if (b.zwrite) {
-        mark_rendered(pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy));
-        mark_high(pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy), b.zpsm);
-    }
-    if (g_dec_on) {  // the decode cache: this batch's decodes saw memory as it was, its draws are writers
-        stamp_pages(pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy), true);
-        if (b.zwrite) stamp_pages(pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy), true);
-    }
+    mark_drawn(b);
     if (hwcache::g_on) {  // the texture cache (hwcache.hpp): this batch reads its textures as they are now, then its draws are writers
         if (hwcache::counting()) hwcache::batch_textures(b.setups.data(), static_cast<std::uint32_t>(b.setups.size() / kSetupWords), kSetupWords);
         hwcache::write_region(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy, hwcache::kDraw);
@@ -8528,7 +8613,7 @@ void flush_batch() {
     if (g_bench.capturing && hw::enabled() && hw::match())  // PS2_GPU_HW_MATCH=1: neutralise the shapes the trial does not draw, so both pictures lack them (after
         for (std::uint32_t i = 0; i < prims; ++i) {           // everything above has read the records as they were)
             std::uint32_t *rec = b.prims.data() + i * kPrimWords;
-            if (!hw::left_out(rec, b.setups.data() + rec[0] * kSetupWords)) continue;
+            if (!hw::left_out(rec, b.setups.data() + rec[0] * kSetupWords, g_scale)) continue;
             rec[2] = 0x7FFF7FFFu;
             rec[3] = 0;
         }
@@ -8573,7 +8658,7 @@ bool batch_conflict(const Range &r, bool clut) {
 bool g_upload_blocks = false;
 bool upload_in_squares(const std::uint32_t *q) {
     const std::uint32_t bw = q[1], psm = q[2], sax = q[3], say = q[4], rrw = q[5], done = q[6], pixels = q[7];
-    if (!rrw || !pixels || hw::enabled()) return false;
+    if (!rrw || !pixels || g_live || (g_bench.configured && hw::enabled())) return false;
     const std::uint32_t first = done / rrw, last = (done + pixels - 1) / rrw;
     if (sax + rrw > 2048 || say + last > 2047) return false;
     std::uint32_t pw, ph;
@@ -10276,6 +10361,7 @@ void submit(WGPUTextureView present_view = nullptr) {
         wt::Scope s(wt::kEncoder);
         enc = wgpuDeviceCreateCommandEncoder(g_device, nullptr);
     }
+    if (card_work) hw::live_encode_stage(enc);
     WGPUPassTimestampWrites writes = WGPU_PASS_TIMESTAMP_WRITES_INIT, present_writes = WGPU_PASS_TIMESTAMP_WRITES_INIT;
     writes.querySet = present_writes.querySet = g_queries;
     writes.beginningOfPassWriteIndex = ts_slot * kTsSlotQueries;
@@ -10284,8 +10370,8 @@ void submit(WGPUTextureView present_view = nullptr) {
     present_writes.endOfPassWriteIndex = ts_slot * kTsSlotQueries + 3;
     WGPUComputePassDescriptor cd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
     if (measure) cd.timestampWrites = &writes;
-    WGPUComputePassEncoder pass;
-    {
+    WGPUComputePassEncoder pass = nullptr;
+    if (!card_work) {
         wt::Scope s(wt::kBeginPass);
         pass = wgpuCommandEncoderBeginComputePass(enc, &cd);
     }
@@ -10308,7 +10394,6 @@ void submit(WGPUTextureView present_view = nullptr) {
     for (const Command &c : g_commands) {
         if (card_work && hw::live_before(command_index)) {  // the card's work that goes before this command (the order of the command stream)
             pass = hw::live_encode(enc, command_index, pass);  // may go on in this compute pass or end it
-            if (!pass) pass = wgpuCommandEncoderBeginComputePass(enc, &cd);
             current = kPipelines;
             current_program = nullptr;
         }
@@ -10316,6 +10401,10 @@ void submit(WGPUTextureView present_view = nullptr) {
         ++g_dispatches[c.pipeline];
         if (skip & (1u << c.pipeline)) continue;
         if (c.param == ink::auxiliary && !ink::capture) continue;
+        if (!pass) {
+            wt::Scope s(wt::kBeginPass);
+            pass = wgpuCommandEncoderBeginComputePass(enc, &cd);
+        }
         const WGPUComputePipeline program = pipeline_of(c);
         if (c.pipeline != current || program != current_program) {
             wt::Scope s(wt::kSetPipeline);
@@ -11619,6 +11708,7 @@ static void configure_scale(std::uint32_t scale) {
 bool init(Mode m) {
     if (m == Mode::off) return false;
     stat::init();
+    hw::read_switches();
     hwcache::init();
     struct Try {
         std::uint32_t backends;  // WGPUInstanceBackend flags (the web build has none)
@@ -11879,8 +11969,9 @@ bool init(Mode m) {
 
     if (!compile_pipelines()) return false;
     ensure_capacity();
-    if (hw::enabled() && !g_bench.configured && os::env("PS2_GPU_HW_LIVE") != "0") {  // PS2_GPU_HW=1 without the bench draws the running game's plain shapes on the card
+    if (hw::enabled() && !g_bench.configured && !g_profile_out && os::env("PS2_GPU_HW_LIVE") != "0") {  // PS2_GPU_HW=1 without the bench draws the running game's plain shapes on the card
         hw::Context hc{g_device, g_queue, g_vram, g_tables, g_clut, g_scratch, g_cache, g_layout, {}, kUpload, kLoadClut, kRaster, kDecode, kSnapshot, g_scale, nullptr, bytes_of_vram(), kGsShader};
+        hc.metal = std::strcmp(g_api_name, "Metal") == 0;
         g_live = hw::live_init(hc);
     }
     g_mode = m;
@@ -12052,6 +12143,7 @@ static bool compile_pipelines(std::uint32_t changing_to) {
     const bool has_adds = shader_text.empty() || shader_text.find("override ADD_ONLY") != std::string::npos;
     const bool has_layer_only = shader_text.empty() || shader_text.find("override LAYER_ONLY") != std::string::npos;
     const bool has_light = shader_text.empty() || shader_text.find("fn raster_light") != std::string::npos;
+    const bool has_zoom = shader_text.empty() || shader_text.find("fn raster_zoom") != std::string::npos;
     auto constants_of = [=](bool mip, bool strips, int variant, bool add = false, bool layer = false, bool light = false, int ahead = 0) {   // ahead: for that resolution, not the one now (g_prepare)
         const int scale_of = ahead ? ahead : scale, tile_of = ahead ? tile_for_scale(static_cast<std::uint32_t>(ahead)) : tile;
         std::vector<std::pair<const char *, double>> list;
@@ -12090,11 +12182,11 @@ static bool compile_pipelines(std::uint32_t changing_to) {
         set(has_strips, "ROWS", strips ? 2.0 : static_cast<double>(tile_of));
         return list;
     };
-    auto make_pipeline = [=](int entry, bool mip, bool strips = false, int variant = kVariantAll, bool add = false, bool layer = false, bool light = false, int ahead = 0) {
+    auto make_pipeline = [=](int entry, bool mip, bool strips = false, int variant = kVariantAll, bool add = false, bool layer = false, bool light = false, int ahead = 0, bool zoom = false) {
         WGPUComputePipelineDescriptor cd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
         cd.layout = g_pipeline_layout;
         cd.compute.module = module;
-        cd.compute.entryPoint = view(light ? "raster_light" : kEntryPoints[entry]);
+        cd.compute.entryPoint = view(zoom ? "raster_zoom" : light ? "raster_light" : kEntryPoints[entry]);
         const auto list = constants_of(mip, strips, variant, add, layer, light, ahead);
         WGPUConstantEntry constants[32];
         std::size_t count = 0;
@@ -12114,6 +12206,8 @@ static bool compile_pipelines(std::uint32_t changing_to) {
     const auto text = std::make_shared<const std::string>(module_text);
     auto make_variant = [=](int slot) -> WGPUComputePipeline {
         const bool mip = slot & kVariants, add = slot & kVariantAdd, layer = slot & kVariantLayer, light = slot & kVariantLight;
+        if (slot == kVariantZoom)
+            return has_zoom ? make_pipeline(kRaster, false, false, kVariantAll, false, false, false, 0, true) : nullptr;
         if (light && !has_light) return nullptr;
         if (!variants_text()) return make_pipeline(kRaster, mip, false, slot & kVariantAll, add, layer, light);
         const std::string code = specialise(*text, constants_of(mip, false, slot & kVariantAll, add, layer, light));
@@ -12175,11 +12269,7 @@ static bool compile_pipelines(std::uint32_t changing_to) {
     // The mipmap variant of the draw program: most games never use it, and on FXC it would double the start. Built in a thread beside the
     // plain programs and the game's own start (the browser build has none and does it after them); a batch with a mipmap table waits for
     // it (pipeline_of).
-    if (g_raster_mip_thread) {
-        if (g_raster_mip_thread->joinable()) g_raster_mip_thread->join();
-        delete g_raster_mip_thread;
-        g_raster_mip_thread = nullptr;
-    }
+    if (auto &mip = shader_workers().mip; mip.joinable()) mip.join();
     if (g_raster_mip) wgpuComputePipelineRelease(g_raster_mip);
     if (g_raster_strips) wgpuComputePipelineRelease(g_raster_strips);
     if (g_raster_strips_mip) wgpuComputePipelineRelease(g_raster_strips_mip);
@@ -12250,7 +12340,7 @@ static bool compile_pipelines(std::uint32_t changing_to) {
 #ifndef __EMSCRIPTEN__
     if (has_mip) {
         g_raster_mip_ready.store(false, std::memory_order_release);
-        g_raster_mip_thread = new std::thread(build_mip);
+        shader_workers().mip = std::thread(build_mip);
     }
 #endif
     if (!changing_to && !build_required(g_pipelines, g_raster_strips)) {
@@ -16637,6 +16727,7 @@ void draw(const State &st, const Vertex *v, int count) {
         cache.flags = make_setup(st, attr, cache.setup);
         cache.route = g_live ? hw::live_route(cache.setup) : 0;
         cache.look = g_live ? hw::live_look() : -1;
+        cache.alpha_limit = g_live ? hw::live_alpha_limit() : 255;
         cache.waits = g_live && cache.route == 0 && hw::live_waits();
         cache.key = static_cast<std::uint64_t>(w[1]) | (static_cast<std::uint64_t>(w[2]) << 14) | (static_cast<std::uint64_t>(w[3]) << 20) |
                     (static_cast<std::uint64_t>(w[5]) << 26) | (static_cast<std::uint64_t>(w[6]) << 40);
@@ -16757,10 +16848,19 @@ void draw(const State &st, const Vertex *v, int count) {
         g_why = kWhyAdds;
         emit_all();
     }
+    const bool no_mip = cache.mip[0] && mip_unused(cache.mip, v, count, fst);
     int sroute = 0;
     if (g_live) {  // a batch is wholly card or wholly painter, cut at a switch; lines and points are the painter's, a shape the chip draws nothing for goes with the batch it is in
-        sroute = (rec[1] & kKindMask) > 1 ? 0 : cache.route;
+        // The live shader has no mip table or replacement glyph lookup.
+        const bool letters = (flags & 18u) == 18u && setup[14] == 0x14u &&
+                             !g_letter_sheets.empty() && g_letters_shown.load(std::memory_order_relaxed);
+        sroute = (rec[1] & kKindMask) > 1 || (cache.mip[0] && !no_mip) || letters ? 0 : cache.route;
         if (sroute == 2) sroute = b.prims.empty() ? 0 : b.route;
+        // Keep a run of constrained blends together after encountering an
+        // unrepresentable alpha. Switching back per triangle forces a full
+        // target round trip. An opaque draw or natural batch break ends it.
+        if (sroute && cache.alpha_limit < 255 &&
+            ((!b.prims.empty() && !b.route) || !hw::check::alpha_safe(rec, cache.alpha_limit))) sroute = 0;
         if (!b.prims.empty() && sroute != b.route) {
             g_why = kWhyRoute;
             emit_all();
@@ -16847,7 +16947,6 @@ void draw(const State &st, const Vertex *v, int count) {
     const std::size_t setups = b.setups.size() / kSetupWords;
     // (a shape all of whose pixels read level 0 with MMAG's filter goes without the setup's mipmap words: mip_unused)
     static const std::uint32_t kNoMip[kMipWords] = {};
-    const bool no_mip = cache.mip[0] && mip_unused(cache.mip, v, count, fst);
     const std::uint32_t *const mip = no_mip ? kNoMip : cache.mip;
     std::uint32_t setup_index;
     if (setups && b.setup_serial == cache.serial && b.setup_no_mip == no_mip) {
@@ -16965,7 +17064,7 @@ void draw(const State &st, const Vertex *v, int count) {
     if (const std::size_t words = b.prims.size(); words % (kPrimWords * tiles::kStreamStep) == 0) {
         const std::uint32_t shapes = static_cast<std::uint32_t>(words / kPrimWords);
         if (g_stream) tiles::feed(g_stream, b.prims.data(), shapes);
-        else if (tiles_to_helper() && tiles::backlog() < tiles::kMaxBacklog) g_stream = tiles::open(b.prims.data(), shapes);
+        else if (b.route != 1 && tiles_to_helper() && tiles::backlog() < tiles::kMaxBacklog) g_stream = tiles::open(b.prims.data(), shapes);
     }
     if (g_exact.pending_valid || g_exact.state == 1) exact_follow(rec, setup);  // it does nothing else (most shapes: a call saved)
     if (g_live && b.route == 1) hw::live_shape(cache.look, setup, rec, fresh_batch);  // the card's checks start now
@@ -17696,8 +17795,11 @@ void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, co
         wgpuQueueWriteBuffer(g_queue, g_vram, 0, layers.data(), layers.size() * 4);
     }
     if (clut.size() >= kClutEntries) wgpuQueueWriteBuffer(g_queue, g_clut, static_cast<std::uint64_t>(g_clut_slot) * kClutEntries * 4, clut.data(), kClutEntries * 4);
-    if (g_live) hw::pal_state(from == to && to == 1 && vram.size() == words ? vram.data() : nullptr, vram.size());
-    if (g_live) hw::live_state_loaded();  // memory is the truth: the card's pictures are dropped, nothing is written back
+    if (g_live) {
+        hw::pal_state(vram.data(), vram.size(), from, g_clut_slot, clut.data(), clut.size());
+        hw::live_state_loaded();  // the old targets must never overwrite the restored VRAM
+        ++g_setup_generation;     // alpha bounds belong to the newly restored palettes
+    }
     wait_idle();
 }
 
@@ -18179,9 +18281,12 @@ void set_scale(std::uint32_t new_scale) {
         ps2::set_video_scale(g_scale);
         return;
     }
-    // the card path (PS2_GPU_HW=1) holds its own handles to the graphics memory and draws at scale 1 only, and the bench keeps a copy of it:
-    // both keep the scale they started with
-    if (hw::enabled() || g_live || hwcache::g_on || g_bench.configured) {
+    // Desktop capture and replay retain references to the original buffers.
+    if (hwcache::g_on || g_bench.configured
+#ifndef PS2_AOT_ONLY
+        || hw::enabled() || g_live
+#endif
+    ) {
         std::fprintf(stderr, "[gpu] the resolution stays %ux: it cannot change while the card path (PS2_GPU_HW) or the bench runs\n", g_scale);
         ps2::set_video_scale(g_scale);
         return;
@@ -18210,6 +18315,13 @@ void set_scale(std::uint32_t new_scale) {
         std::fprintf(stderr, "[gpu] could not prepare %ux shaders, keeping %ux\n", new_scale, g_scale);
         ps2::set_video_scale(g_scale);
         return;
+    }
+    // The old VRAM is now coherent and the replacement buffers and shaders
+    // are ready. Retire targets tied to the previous scale only at commit.
+    if (g_live) {
+        hw::live_deactivate();
+        g_live = false;
+        ++g_setup_generation;
     }
     // The glyph cache switches from 2x to 4x sheets across this boundary.
     // A partially uploaded 2x sheet must never be completed as a 4x sheet.
@@ -18304,14 +18416,16 @@ bool scale_prepared(int wanted) {
     if (!make) return true;
     g_preparing_since = now_ms();
     g_preparing.store(wanted, std::memory_order_release);
-    std::thread([make = std::move(make), wanted] {
+    auto &prepare = shader_workers().prepare;
+    if (prepare.joinable()) prepare.join();
+    prepare = std::thread([make = std::move(make), wanted] {
         lower_this_thread();
         const auto start = std::chrono::steady_clock::now();
         make(wanted);
         std::fprintf(stderr, "[gpu] the draw programs of %dx compiled in %.0f ms, beside the game\n", wanted, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
         g_prepared.store(wanted, std::memory_order_release);
         g_preparing.store(0, std::memory_order_release);
-    }).detach();
+    });
     return false;
 }
 
@@ -18351,7 +18465,7 @@ std::uint64_t picture_work() {  // everything given to the chip that is not the 
     std::uint64_t total = g_commands.size();
     for (int k = 0; k < kPipelines; ++k)
         if (k != kDisplay) total += g_dispatches[k];
-    return total - ink::extra_rasters;
+    return total - ink::extra_rasters + g_live_batches;
 }
 
 void picture_key(const DisplaySource &src, std::uint32_t (&key)[29]) {
@@ -18456,7 +18570,7 @@ bool present(const DisplaySource &given) {
     static const bool show_again = skip_asked == "1" ? false : kPresentEveryRefresh;
     bool repeat = false;  // an unchanged picture shown again (show_again)
     bool again = false;   // the game's picture is the last one: with or without a change in the panel over it (the FPS box is painted at every refresh). For the presents' pace
-    if (skip_same && !g_live && !mid::g_in_tick) {
+    if (skip_same && !mid::g_in_tick) {
         std::uint32_t key[29];
         picture_key(src, key);
         const std::uint64_t work = picture_work();
@@ -18779,6 +18893,14 @@ bool present_again(bool update_scale) {
     wgpuTextureViewRelease(target);
     wgpuTextureRelease(st.texture);
     return shown;
+}
+
+std::uint64_t zoom_dispatches() { return g_zoom_dispatches; }
+
+// Sample on the render thread, after all of this frame's batches.
+bool hardware_counts(std::uint64_t &shapes, std::uint64_t &drawn, std::uint64_t &fallbacks) {
+    hw::live_counts(shapes, drawn, fallbacks);
+    return g_live;
 }
 
 double busy_ms() {

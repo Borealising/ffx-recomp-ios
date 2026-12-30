@@ -19,8 +19,9 @@
 namespace ps2::quick {
 void service(); // the frame boundary, advanced explicitly in this test
 void finish();
-void prune();
+void prune(const std::filesystem::path &published = {});
 void save(const std::string &stem);
+std::string unique_name(const std::filesystem::path &dir, const std::string &stem);
 extern std::atomic<std::int64_t> g_asked_at;
 extern std::size_t g_size_hint;
 }
@@ -239,6 +240,23 @@ void checkPruning() {
     quick::prune();
     check(!fs::exists(first) && !fs::exists(backup) && quick_state_names().size() == 20, "oldest save was not pruned");
     check(fs::exists(foreign) && fs::exists(broken), "pruned a foreign or damaged file");
+
+    // Saves imported via Files can have future timestamps. Even with 20
+    // later files in this directory, the new state must survive pruning.
+    const auto published = dir / "quick_clock.state";
+    fs::copy_file("states/" + newer, published);
+    fs::last_write_time(published, fs::file_time_type::clock::now() - 1h);
+    quick::prune(fs::absolute(published));
+    check(fs::is_regular_file(published) && quick_state_names().size() == 20, "clock rollback displaced the new state");
+
+    // An interrupted import can leave only the card, thumbnail or an
+    // unavailable name. Never reuse the name of any of those files.
+    std::ofstream(dir / "quick_repeat.state.ps2").put('x');
+    std::ofstream(dir / "quick_repeat_2.state.thumb").put('x');
+    fs::create_symlink("missing", dir / "quick_repeat_3.state");
+    check(quick::unique_name(dir, "quick_repeat") == "quick_repeat_4", "save would reuse an occupied name");
+    for (int n = 4; n <= 100; ++n) std::ofstream(dir / ("quick_repeat_" + std::to_string(n) + ".state")).put('x');
+    check(quick::unique_name(dir, "quick_repeat").empty(), "name exhaustion would overwrite a state");
     g_options.quick_dir = previous;
 }
 

@@ -2,6 +2,13 @@
 
 using namespace ffx::picture;
 
+static_assert(!canTryHardware(0, 0, 2048 * MiB));
+static_assert(!canTryHardware(5, 0, 2048 * MiB));
+static_assert(!canTryHardware(3, 1, 2048 * MiB));
+static_assert(!canTryHardware(4, 2, 2048 * MiB));
+static_assert(!canTryHardware(4, 0, room(4, true) + 320 * MiB - 1));
+static_assert(canTryHardware(4, 0, room(4, true) + 320 * MiB));
+static_assert(canTryHardware(1, 0, 2048 * MiB));
 static_assert(renderBytes(1) == 16 * MiB);
 static_assert(renderBytes(2) == 64 * MiB);
 static_assert(renderBytes(3) == 144 * MiB);

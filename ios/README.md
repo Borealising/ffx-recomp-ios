@@ -1,6 +1,6 @@
 # FFX Recomp on iPad
 
-**0.0.4** · [Community test guide](TESTING.md) · [0.1 roadmap](ROADMAP.md) · [License](../LICENSE)
+**0.0.5** · [Community test guide](TESTING.md) · [0.1 roadmap](ROADMAP.md) · [License](../LICENSE)
 
 This experimental iOS front end uses the upstream PS2 runtime and your own disc. It targets Apple silicon Macs for the build and arm64 iOS or iPadOS 17 and later for play. The main game, vector programs and disc effects are translated on the Mac before signing. The device runs that code without JIT permission. Metal still compiles graphics shaders.
 
@@ -13,6 +13,8 @@ The install helper targets iPad. The Xcode target also includes iPhone, which st
 3. Tap the top-center **Pause** button. **Quick Save** captures the session and resumes. **Quick Load** lists the 20 most recent quick saves for this disc, newest first. Tap a date, check the confirmation, then tap **Load** to rewind. A missing thumbnail does not prevent loading.
 4. Save at in-game save points too. Quick Load leaves the memory card unchanged. To back up progress, close the app and copy the entire **Saves** folder from **Files → On My iPad → FFX Recomp**. Keep the memory card and quick saves together.
 5. **Pause → Controls & Display** adjusts touch opacity and offers button haptics on supported devices. Touch controls hide when a gamepad connects. Use this page to show them alongside a gamepad or hide them while a hardware keyboard is connected. Disconnecting the last external input brings them back.
+
+If a memory card is missing, 0.0.5 looks for the newest valid local backup before creating a blank card. If the existing card is damaged or changes while the game is running, keep the entire Saves folder and check the warning before continuing. Keep a separate backup outside the app.
 
 ### Keyboard shortcuts
 
@@ -85,9 +87,15 @@ Enable **Show performance** in **Controls & Display** to compare settings. The f
 
 In **Pause → Controls & Display**, the performance panel freezes the last active sample, covering up to about ten seconds. Compare the same scene with one setting changed. Long frame gaps indicate uneven presentation even if game speed averages 100%. Audio gaps count missing samples at the app’s audio source. They cannot measure delay in headphones. **Review Test Details** lets you inspect the measurements before sharing them.
 
+### Hardware renderer (Experimental)
+
+On the start screen, choose a fixed **1× to 4×** scale and **Original** text. Turn on **Hardware renderer (Experimental)** before tapping **Play**. The switch requires extra free memory. Auto, 5× and HD text use the standard renderer.
+
+Both paths use Metal. The experimental path sends suitable shapes to the GPU’s triangle rasterizer. The standard compute renderer handles the remaining effects. Changing resolution during play returns to standard rendering for the rest of that session. Relaunch to try the switch again. If you see missing effects, unusual edges or slowdowns, compare the same scene with the switch off. [See the measurements](TESTING.md#005-renderer-checks).
+
 ### Update a previous iPad build
 
-Back up **Saves** first. Use the same source folder, work directory, team and bundle identifier. If upgrading from 0.0.3 or an early 0.0.4 preview, run one full build with the same ISO to regenerate the battle effects and camera rules. From the repository root, run
+Back up **Saves** first. Use the same source folder, work directory, team and bundle identifier. If you built the final 0.0.4 preview, use `python3 ios/build.py --app-only` followed by the two install commands below. If upgrading from 0.0.3 or an early 0.0.4 preview, run one full build with the same ISO to regenerate the battle effects and camera rules. From the repository root, run
 
 ```sh
 python3 ios/build.py "/path/to/your-own-disc.iso"
@@ -109,7 +117,7 @@ Install Xcode with its iOS SDK, CMake 3.24 or later and Python 3.10 or later. Se
 
 Use the original European PS2 DVD image (SCES-50490 to SCES-50494) or the Japanese International release (SLPS-25088). The US release, remaster and compressed container formats are unsupported. International starts the new-game prompts in English. The in-game language choice and existing saves still apply. Japanese audio replacement, the desktop launcher, two-player mode and HD texture packs are outside this port.
 
-Start with [the fork’s source](https://github.com/Borealising/ffx-recomp-ios). Use a checkout or source archive whose `ios/VERSION` reads `0.0.3` for these features. Open Terminal in the folder containing `ios`, substitute the path to your own image and keep this folder in place for future signing.
+Start with the [0.0.5 preview branch](https://github.com/Borealising/ffx-recomp-ios/tree/ios-0.0.5). Check that `ios/VERSION` reads `0.0.5`. Open Terminal in the folder containing `ios`, substitute the path to your own image and keep this folder in place for future signing.
 
 ```sh
 python3 ios/build.py "/path/to/your-own-disc.iso"
