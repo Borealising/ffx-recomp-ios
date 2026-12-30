@@ -15,6 +15,7 @@
 
 namespace ps2::gs::gpu {
 bool letters_loaded();
+bool hardware_counts(std::uint64_t &shapes, std::uint64_t &drawn, std::uint64_t &fallbacks);
 }
 
 namespace {
@@ -53,7 +54,7 @@ int buffer_limit() {
 }
 
 // Flat red on black, with a diagonal along x + 2y = 256.
-void triangle(std::uint8_t red) {
+void triangle(std::uint8_t red, bool depth24 = false) {
     gpu::write_state(Pixels(kMemorySize / 4), 1, Pixels(512));
     State state{};
     state.prim = 3;
@@ -61,6 +62,7 @@ void triangle(std::uint8_t red) {
     auto &ctx = state.ctx[0];
     ctx.frame = std::uint64_t{width / 64} << 16;
     ctx.zbuf = 0x100ull | (1ull << 32);  // no depth writes
+    if (depth24) ctx.zbuf |= (1ull << 24);
     ctx.test = 3ull << 16;               // depth always passes
     ctx.scissor = ((width - 1ull) << 16) | ((height - 1ull) << 48);
     auto point = [red](unsigned x, unsigned y) {
@@ -131,6 +133,31 @@ int main(int argc, char **argv) {
     check(target.size() == 1 && target[0] >= '2' && target[0] <= '5', "expected scale 2 through 5");
     const unsigned scale = target[0] - '0';
     const bool warmup = mode == "warmup" || mode == "pipeline";
+    if (mode == "hardware") {
+        init();
+        check(gpu::mode() == gpu::Mode::primary && gpu::scale() == scale, "hardware startup failed");
+        std::uint64_t shapes, drawn, rejected;
+        const auto active = [&] { return gpu::hardware_counts(shapes, drawn, rejected); };
+        check(active() && !shapes && !drawn, "hardware path was not selected");
+        triangle(0x80, true);
+        const auto frame = display();
+        check(active() && shapes == 1 && drawn == 1 && !rejected, "triangle bypassed hardware drawing");
+        check(frame[32 * width * scale * scale + 64 * scale] == 0xff000080 && frame.back() == 0xff000000,
+              "hardware colour or clear lost");
+        // write_state invalidates all cached targets, even at an unchanged scale.
+        triangle(0xff, true);
+        const auto next = display();
+        check(next != frame && active() && shapes == 2 && drawn == 2, "stale targets after loading state");
+        check(edge_steps(next, scale) >= 80 * scale, "hardware picture was stretched");
+        const auto restored = change(next, 1, 1, false);
+        check(!active() && drawn == 2 && shapes == 2, "switch failed to retire hardware targets");
+        check(restored[32 * width + 64] == 0xff0000ff && restored.back() == 0xff000000,
+              "target data lost on scale change");
+        triangle(0x80);
+        check(display()[32 * width + 64] == 0xff000080 && !active() && drawn == 2, "compute fallback failed");
+        std::printf("Metal hardware passed at %ux, restored state and switched to 1x\n", scale);
+        return 0;
+    }
     check(warmup || mode == "immediate" || mode == "budget" || mode == "readback" || mode == "letters", "unknown test mode");
     init();
     check(gpu::mode() == gpu::Mode::primary, "primary GPU unavailable");

@@ -70,6 +70,12 @@ inline bool set_env(const char *name, const std::string &value) {
 // that last part a power cut a moment after the move can bring back the old file, or on some file systems a file of zeros.
 // Returns false (and why, if asked) when the move did not happen. Defined in runtime/src/os.cpp.
 bool move_replacing(const std::string &from, const std::string &to, std::string *why = nullptr);
+#ifdef PS2_TWIN_SIDE
+// The secondary audio processor has no memory card (see twin_b.cpp).
+inline bool move_new(const std::string &, const std::string &, std::string *) { return false; }
+#else
+bool move_new(const std::string &from, const std::string &to, std::string *why);
+#endif
 
 // Holds a lock file for as long as this object lives (in practice: the whole run), so that two runs of the program never use the
 // same memory card at the same time; each would write its own card over the other's saves. On Windows the file is opened with no
@@ -96,7 +102,9 @@ private:
 // as it was, plus a stray .tmp file that the next write overwrites.
 // Returns false (and why, if asked) when the file was not replaced; the old file is then untouched.
 // PS2_TEST_CUT_BEFORE_RENAME=1 ends the program right before the rename, as a crash there would (tests/save_files.cpp).
-inline bool replace_file(const std::string &target, const void *data, std::size_t size, std::string *why = nullptr) {
+// A new backup or quick save must not overwrite a file restored by the
+// user while its temporary file was being written.
+inline bool replace_file(const std::string &target, const void *data, std::size_t size, std::string *why = nullptr, bool create_only = false) {
     const std::string temp = target + ".tmp";
 #if defined(_WIN32) || defined(__EMSCRIPTEN__)
     std::FILE *f = open(temp, "wb");
@@ -136,9 +144,10 @@ inline bool replace_file(const std::string &target, const void *data, std::size_
     // On Windows a virus scanner often opens a file that was just written for a moment, and the rename then fails with "the file
     // is used by another process" (seen with a 45 MB save state); it is tried again for up to a second.
     std::string failed;
-    for (int attempt = 0; attempt < 20; ++attempt) {
+    const auto move = create_only ? move_new : move_replacing;
+    for (int attempt = 0; attempt < (create_only ? 1 : 20); ++attempt) {
         if (attempt) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        if (move_replacing(temp, target, &failed)) return true;
+        if (move(temp, target, &failed)) return true;
     }
     if (why) *why = "cannot replace " + target + ": " + failed;
     std::filesystem::remove(path(temp), error);

@@ -1,4 +1,5 @@
 #import "Disc.h"
+#include "iop/sio2.hpp"
 #import <CommonCrypto/CommonDigest.h>
 #include <array>
 #include <cerrno>
@@ -161,10 +162,11 @@ static NSString *verificationToken(NSString *digest, const struct stat &info) {
                 NSError *err;
                 [fm createDirectoryAtURL:self.saves withIntermediateDirectories:YES attributes:nil error:&err];
                 NSURL *card = [self.saves URLByAppendingPathComponent:@"ffx.ps2"];
-                if (!err && ![fm fileExistsAtPath:card.path]) {
+                if (!err) {
                     NSURL *blank = [NSBundle.mainBundle URLForResource:@"Blank" withExtension:@"ps2"];
-                    if (blank) [fm copyItemAtURL:blank toURL:card error:&err];
-                    else problem = @"The memory card template is missing. Rebuild the app.";
+                    if (!ps2::iop::sio2::prepare_card(card.fileSystemRepresentation, blank.fileSystemRepresentation ?: ""))
+                        problem = blank ? @"Could not open or restore the memory card. Check the Saves folder in Files and available space."
+                                        : @"The memory card template is missing. Rebuild the app.";
                 }
                 if (err) problem = err.localizedDescription;
             }

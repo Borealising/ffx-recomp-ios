@@ -17,6 +17,12 @@ constexpr std::uint64_t bindingBytes(unsigned scale) { return renderBytes(scale)
 constexpr std::uint64_t room(unsigned scale, bool launching) {
     return (launching ? 512 : 256) * MiB + 2 * renderBytes(scale);
 }
+// The experimental renderer owns a separate pool of render targets and
+// staging buffers. Reserve that headroom before opting in for this launch.
+constexpr bool canTryHardware(unsigned selection, int textStyle, std::uint64_t freeBytes) {
+    return selection >= 1 && selection <= 4 && textStyle == 0 &&
+           freeBytes >= room(selection, true) + 320 * MiB;
+}
 constexpr unsigned ceiling(std::uint64_t bindingLimit, std::uint64_t workingSet) {
     unsigned result = 1;
     for (unsigned scale = 2; scale <= highestScale; ++scale) {

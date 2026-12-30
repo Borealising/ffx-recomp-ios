@@ -1,6 +1,6 @@
 # Testing FFX Recomp on iPad
 
-[Build the 0.0.4 preview](README.md) with your own supported disc and signing identity. Start with disposable progress. Before any update, close the app and copy the entire **Files → On My iPad → FFX Recomp → Saves** folder somewhere safe. Restore it only while the app is fully closed. Keep the same team, work directory and bundle identifier for an in-place update. Upgrading from an earlier version requires one full build with your original disc.
+[Build the 0.0.5 preview](README.md) with your own supported disc and signing identity. Start with disposable progress. Before any update, close the app and copy the entire **Files → On My iPad → FFX Recomp → Saves** folder somewhere safe. Restore it only while the app is fully closed. Keep the same team, work directory and bundle identifier for an in-place update. See the [upgrade instructions](README.md#update-a-previous-ipad-build) for when to rebuild with your original disc.
 
 ## First session
 
@@ -23,6 +23,27 @@ If the app warns that the card or its backup could not be written, preserve your
 - Rotate the iPad while playing and while paused. Resize the window. Try larger text, Reduce Motion and Reduce Transparency. Check the resolution selector, both save menus and the Resume button. iPadOS 26 and later use UIKit Liquid Glass when built with the corresponding SDK. Earlier releases use the compatible UIKit styles.
 - Change touch opacity, then connect and disconnect a gamepad or [hardware keyboard](README.md#keyboard-shortcuts). Check that a disconnected input releases its buttons. Try switching apps with a stick held. The game must stop while inactive and stay paused if you left the menu open.
 - Check headphones, speaker changes and interruptions at a comfortable volume. Note skips, speed changes and whether voices stay in sync. For a [0.1 performance test](ROADMAP.md), spend 30 minutes at each of 1× and 2× in comparable scenes. Record start and end performance, heat, battery changes and any deterioration.
+
+## 0.0.5 renderer checks
+
+1. Use the same scene and fixed scale twice with **Original** text and the same upscaler. Start once with **Hardware renderer (Experimental)** off and once with it on. Relaunch between trials.
+2. Compare character edges, the sky behind hair, bright effects, menus, audio and motion during the opening battle. Check game speed and presentation rate separately. A full-speed International battle normally shows about 30 new pictures per second.
+3. While the experimental path is active, change resolution in Pause. Confirm the game continues with the standard renderer. Try a quick save, a cold launch and a load. Keep tests on disposable progress.
+4. Report first-run stalls separately from steady play. Stop if the device gets hot. [Track remaining checks for 0.0.6](https://github.com/Borealising/ffx-recomp-ios/issues/9).
+
+### M2 iPad Pro measurements
+
+These are short 0.0.5 development samples from the same isolated International battle checkpoint and controls. Each run used 4:3, 4× (2048 × 1664), Original text and MetalFX Spatial (2730 × 2048 viewport). The windows cover about 24.4 seconds of game time. All three windows reported nominal thermal state.
+
+| Path | Elapsed | Game speed | New pictures/s | Audio gaps |
+| --- | ---: | ---: | ---: | ---: |
+| Early standard baseline | 40.0 s | 60.8% | 18.2 | 45 ms |
+| Optimized standard | 32.0 s | 76.1% | 22.8 | 470 ms |
+| Experimental hardware | 34.0 s | 71.7% | 21.5 | 70 ms |
+
+The hardware path drew 84.4% of submitted shapes. The remaining work used compute. The longer standard run reached serious thermal pressure after this window and was stopped. These samples include first-use stalls. They do not establish sustained performance. The later Metal blend correction and 3× optimizations were checked on the Mac and still need device confirmation.
+
+On the iPad, two diagnostic quick saves loaded across a 2× → 1× → 2× switch. One loaded again after a cold launch. A full New Game to Besaid save-point check remains open.
 
 ## Focused 0.0.4 checks
 
@@ -98,6 +119,8 @@ The disc check reads the battle effect index independently of the translation sc
 
 A developer diagnostic launch with `FFX_TEST=1` runs from a separate card and quick-save folder in Caches, with the mixer silenced. This folder is disposable. A normal launch from the Home Screen uses the player’s files.
 
+- `FFX_TEST_HW=1` opts into hardware drawing for fixed 1× to 4× with Original text and sufficient memory. Verify `hwActive` in the report.
+- `FFX_TEST_FROM_FRAME=<number>` requests a unique diagnostic quick save ending in that frame number. A missing or ambiguous selection stops the test before launch.
 - `FFX_TEST_SCALE=0` selects Auto. Values 1 to 5 select a fixed scale if offered on the device.
 - `FFX_TEST_ASPECT=0` uses 4:3. Use 1 for 16:10 or 2 for 16:9. The log separates the selection from the fitted image dimensions. Compare one camera setting per run.
 - `FFX_TEST_EXPAND=1` requests a 4:3 frame with more vertical scenery in either wide view. Omit it for letterboxing. Check `lensVerified` and `expandedSamples` in the summary. A verified disc can include scenes with no adjustable 3D camera.
@@ -113,3 +136,10 @@ python3 ios/tests/performance_report.py --skip 4 --seconds 30 < "/path/to/privat
 ```
 
 This skips the first four seconds after the first active-play reading. The report ends at the first complete sample that spans at least 30 seconds. It includes numeric measurements and thermal categories. MetalFX and audio costs appear as `null` when no frames or audio requests were recorded. A fallback to the normal picture for overlapping letters is expected and does not count as a preparation failure. Keep the log private and review the summary before sharing.
+
+
+To compare two private diagnostic logs from the same scene, checkpoint and input, use the same fixed scale and picture settings. The report matches elapsed game time, rejects incompatible windows and omits filenames. Review the numeric result before sharing. Keep both raw logs private.
+
+```sh
+python3 ios/tests/performance_report.py --skip 0 --seconds 32 --compare trial.log < baseline.log
+```

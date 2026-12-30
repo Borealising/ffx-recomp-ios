@@ -13,6 +13,8 @@ namespace ps2::iop::sio2 {
 
 void state(ps2::state::Stream &s);
 
+// For an app with a formatted card template. Existing cards stay untouched.
+bool prepare_card(const std::string &file, const std::string &blank);
 void reset();
 std::uint32_t read(std::uint32_t a);
 void write(std::uint32_t a, std::uint32_t v);

@@ -55,6 +55,9 @@ NSString *FFXAspectName(FFXAspect aspect);
 @property (nonatomic, readonly) NSString *upscalerStatus;
 @property (nonatomic) NSInteger textStyle; // 0 original, 1 HD, 2 HD slim
 @property (nonatomic) BOOL nativeText;
+@property (nonatomic) BOOL hardwareRenderer; // opt in before Play, for one session only
+@property (nonatomic, readonly) BOOL canTryHardware;
+@property (nonatomic, readonly) BOOL hardwareActive;
 @property (nonatomic, readonly) uint64_t nativeTextFrames;
 @property (nonatomic, readonly) BOOL hdTextLoaded;
 @property (nonatomic) BOOL smoothEdges;

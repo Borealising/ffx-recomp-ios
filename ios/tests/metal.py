@@ -75,6 +75,20 @@ def cases(exe, scale, count, expected):
     return values
 
 
+def check_zoom(zoom, scale):
+    # Each process reads its shader settings once. Compare the two renders
+    # on the same adapter and wait for the fast pipeline instead of falling back.
+    with tempfile.TemporaryDirectory(dir=zoom.parent) as folder:
+        reference = Path(folder) / "zoom.bin"
+        options = dict(PS2_GPU_VARIANTS_WAIT="1", PS2_SCALE_AHEAD="0")
+        run(zoom, scale, "reference", reference, PS2_GPU_ZOOM="0", **options)
+        result = run(zoom, scale, "compare", reference, PS2_GPU_ZOOM="1", **options)
+        lines = result.stdout.splitlines()
+        if not lines or not lines[-1].startswith("Zoom passed"):
+            raise RuntimeError("Missing filtered and point copy results")
+        print(lines[-1], flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     choice = parser.add_mutually_exclusive_group()
@@ -110,13 +124,20 @@ def main():
     cover = compile_test(build.ENGINE / "tests/scale_cover.cpp", out, wgpu)
     edges = compile_test(build.ENGINE / "tests/scale_edges.cpp", out, wgpu)
     scale = compile_test(TESTS / "scale.cpp", out, wgpu)
+    blend = compile_test(TESTS / "hardware_blend.cpp", out, wgpu)
+    for dual in ("1", "0"):
+        result = run(blend, 2, PS2_GPU_HW="1", PS2_GPU_HW_ASYNC="0", PS2_GPU_HW_SWITCH_MIN="0",
+                     PS2_GPU_HW_INDEP_MAX="all", PS2_GPU_HW_DUAL=dual, PS2_SCALE_AHEAD="0")
+        if not result.stdout.startswith("Metal hardware blend passed"):
+            raise RuntimeError("Missing hardware blend result")
+        print(result.stdout.strip(), flush=True)
     coverage = r"never 0, once (?P<samples>[1-9]\d*), twice or more 0"
     texture = r"sheet 0, other piece 0, empty 0"
     native = cases(cover, 1, 12, coverage)
     native_edges = cases(edges, 1, 10, texture)
 
     def switch(mode, target, **options):
-        start = target if mode == "budget" else 1
+        start = target if mode in ("budget", "hardware") else 1
         result = run(scale, start, mode, str(target), target=target, **options)
         if mode == "budget":
             # A 1x picture alone would also pass if the startup request was ignored.
@@ -156,6 +177,7 @@ def main():
             (manifest.parent / image).symlink_to(original / image)
         lettering(manifest, "1", False)
     print("Metal HD letters passed for both editions and an incomplete set", flush=True)
+    zoom = None
     for target in targets:
         if target > 2:
             limit = int(subprocess.check_output([scale, "limit"], cwd=out, timeout=30))
@@ -165,8 +187,15 @@ def main():
             print(f"Metal binding limit {limit} bytes, {target}x scratch {scratch >> 20} MiB", flush=True)
         if target in (2, 4):
             switch("budget", target, PS2_SCALE_AHEAD="0", PS2_TEST_SCALE_BUDGET_MB="32")
+        if target in (3, 4):
+            if zoom is None:
+                zoom = compile_test(TESTS / "zoom.cpp", out, wgpu)
+            check_zoom(zoom, target)
         if target in (2, 3):
             switch("pipeline", target, PS2_TEST_SCALE_PIPELINE_FAIL_ONCE="1")
+        if target <= 4:
+            switch("hardware", target, PS2_GPU_HW="1", PS2_GPU_HW_ASYNC="0", PS2_SCALE_AHEAD="0",
+                   PS2_GPU_HW_SWITCH_MIN="0", PS2_GPU_HW_INDEP_MAX="all", PS2_GPU_HW_CAP_MB="192")
         switch("immediate", target, PS2_SCALE_AHEAD="0")
         switch("warmup", target)
         if native_edges != cases(edges, target, 10, texture):

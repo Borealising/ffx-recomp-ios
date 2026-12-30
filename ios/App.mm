@@ -1,4 +1,6 @@
 #include <cstdio>
+#include <charconv>
+#include <cstring>
 #import <UIKit/UIKit.h>
 #import <Metal/Metal.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -294,7 +296,32 @@ static UIButton *button(NSString *text, NSString *symbol, BOOL primary) {
             [NSString stringWithFormat:@"Select the same %@ ISO you used on your Mac, or copy it into the FFX Recomp folder with Finder.", self->_disc.sizeLabel];
         if (getenv("FFX_TEST")) {
             std::fprintf(stderr, "[ios-test] verified %d problem %d\n", (int)ok, (int)(problem != nil));
-            if (ok && !getenv("FFX_TEST_UI")) [self begin];
+            if (!ok || getenv("FFX_TEST_UI")) return;
+            if (const char *frame = getenv("FFX_TEST_FROM_FRAME")) {
+                // Only select a unique checkpoint in the diagnostic picker.
+                // Never accept a path or silently start at the title screen.
+                unsigned number = 0;
+                const char *end = frame + std::strlen(frame);
+                const auto parsed = std::from_chars(frame, end, number);
+                if (getenv("FFX_TEST_UPGRADE") || parsed.ec != std::errc{} || parsed.ptr != end || !number)
+                    return;
+                NSString *suffix = [NSString stringWithFormat:@"_f%06u.state", number];
+                FFXSave *match = nil;
+                for (FFXSave *save in self->_session.quickSaves) {
+                    if (![save.file hasSuffix:suffix]) continue;
+                    if (match) {
+                        std::fprintf(stderr, "[ios-test] ambiguous checkpoint\n");
+                        return;
+                    }
+                    match = save;
+                }
+                if (!match) {
+                    std::fprintf(stderr, "[ios-test] missing checkpoint\n");
+                    return;
+                }
+                self->_launchSave = match;
+            }
+            [self begin];
         }
     }];
 }

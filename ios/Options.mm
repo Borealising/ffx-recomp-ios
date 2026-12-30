@@ -93,7 +93,9 @@ static NSString *textName(NSInteger index) {
 @implementation FFXPictureView {
     FFXSession *_session;
     UISegmentedControl *_scale, *_aspect;
-    UISwitch *_smooth, *_nativeText, *_expand;
+    UISwitch *_smooth, *_nativeText, *_expand, *_hardware;
+    UIStackView *_hardwareRow;
+    UILabel *_hardwareHint;
     UIButton *_upscaler, *_text;
     UIStackView *_upscalerRow, *_textRow, *_nativeRow, *_expandRow;
     UILabel *_hint, *_current, *_aspectHint, *_upscalerHint, *_upscalerStatus, *_textHint;
@@ -213,6 +215,15 @@ static NSString *textName(NSInteger index) {
         [self setCustomSpacing:4 afterView:_nativeRow];
         _textHint = line(@"", UIFontTextStyleFootnote, soft);
         [self addArrangedSubview:_textHint];
+
+        _hardware = [UISwitch new];
+        _hardware.accessibilityIdentifier = @"hardwareRenderer";
+        [_hardware addTarget:self action:@selector(selectRenderer) forControlEvents:UIControlEventValueChanged];
+        _hardwareRow = toggle(@"Hardware renderer (Experimental)", _hardware);
+        _hardwareHint = line(@"", UIFontTextStyleFootnote, soft);
+        [self addArrangedSubview:_hardwareRow];
+        [self setCustomSpacing:4 afterView:_hardwareRow];
+        [self addArrangedSubview:_hardwareHint];
         [self refresh];
     }
     return self;
@@ -296,12 +307,36 @@ static NSString *textName(NSInteger index) {
     _session.renderScale = _session.renderScales[index].integerValue;
     [self refresh];
 }
+- (void)selectRenderer {
+    _session.hardwareRenderer = _hardware.on;
+    [self refreshRenderer];
+}
+- (void)refreshRenderer {
+    const BOOL playing = _session.ready;
+    _hardwareRow.hidden = playing;
+    _hardwareHint.hidden = playing && !_session.hardwareRenderer;
+    _hardware.enabled = !playing && _session.canTryHardware;
+    _hardware.on = _hardware.enabled && _session.hardwareRenderer;
+    if (playing) {
+        _hardwareHint.text = _session.hardwareActive
+            ? @"Experimental hardware rendering is active. A resolution change returns to the standard renderer."
+            : @"The standard renderer is active. You can try hardware rendering again on the next launch.";
+    } else if (_session.renderScale < 1 || _session.renderScale > 4 || _session.textStyle) {
+        _hardwareHint.text = @"Choose a fixed resolution from 1× to 4× and Original text to try this for one session.";
+    } else if (!_hardware.enabled) {
+        _hardwareHint.text = @"There isn’t enough free memory for the experimental renderer.";
+    } else {
+        _hardwareHint.text = @"For this session only. Effects may look different and some scenes may run slower.";
+    }
+    _hardware.accessibilityHint = _hardwareHint.text;
+}
 - (void)selectSmoothing { _session.smoothEdges = _smooth.on; }
 - (void)selectNativeText {
     _session.nativeText = _nativeText.on;
     [self refreshText];
 }
 - (void)refreshText {
+    [self refreshRenderer];
     // Stock sessions allocate no glyph cache. Enable it before Play, then
     // switch between the loaded designs in Pause without a restart.
     _textRow.hidden = _session.ready && !_session.hdTextLoaded;
