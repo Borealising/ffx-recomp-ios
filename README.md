@@ -1,3 +1,9 @@
+Archived; please use https://github.com/Borealising/Sinner
+
+
+---
+
+
 # FFX Recomp
 
 **iOS and iPadOS · 0.0.3 · Community test preview**
